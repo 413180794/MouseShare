@@ -429,3 +429,12 @@ scripts/build-pointer-capture.sh "$HOME/Applications/MouseShare 指针采集.app
 打开采集器，首次按系统提示授予该采集器屏幕录制权限并重新打开。用 Windows 鼠标进入 Mac，点击 Persona 的空白输入框，把指针留在输入框的空白处。检测到 Persona 在前台、Mac 正在接收且指针停稳后，听到提示音，用 Mac 自带键盘输入测试文字 20 秒。采集器最多等 3 分钟。完成后 Finder 定位到本次样本。辅助功能和输入监控须在 MouseShare 中就绪，Windows 共享须可用。
 
 样本保存在 `~/Library/Application Support/MouseShare/PointerSamples/`。画面仅包括开始时指针周围 128×128 个逻辑点，无音频；ScreenCaptureKit 请求最高 60 Hz，并保留实际提交的视频帧时间。用 `frames.csv` 的 unix_ms 对齐 `mac.jsonl` 的 wall_ms，在图像中心和光圈边缘分别查看像素。按 `interval.json` 的 windows_minus_mac_ms 从 Windows 时间减去偏移，同时报告误差。使用本机现有的 `ssh win` 归档 Windows 片段；访问失败时保留本机录像并注明缺少远端片段。静止画面可能少于 60 帧/秒，报告实际帧距和丢帧数。把原始视频保存在本机，任何可外发片段需先检查取景区域中的文字。
+
+## v0.7.10 · Mac 接收端打字、点击与输入法
+
+[同一待办的后续验收](persona://task/todo_60c86601a95f88b9)。本轮采用自然使用日志和独立测试窗口，由执行者采集。用 Mac 的按下与抬起时间划定打字区间，将 Windows 发送、Mac 收包、Quartz 投递、光圈位置和接管记录按时钟对齐。macOS 26.7.1 的 07:19 样本有 50 次本地按下和 50 次抬起，区间内收到并投递 94 次移动，光圈移动 69 次。没有记录到释放控制或光圈显隐。已有 07:16 录像与该打字时段不重叠。
+
+0.7.10 保留打字后 150 毫秒内的一个逻辑点净位移，继续同向移动、点击、滚动或窗口到期时投递所需位置，反向抵消时保持静止。回切边缘的判断继续使用实际位移。远端点击直接采用有序输入流中的坐标。已安装版本在 macOS 与 Windows 均报告一个对端，新旧 Mac 包的签名要求互相验证通过，新包已从安装位置实测继承两项权限。
+
+- 使用 `python -m pytest -q tests/test_engine.py tests/test_native.py` 复核短时微移、慢速移动、点击落点、左右 Ctrl 和软件合成粘贴。Windows 文件 offer 的到达次序由 `tests/test_file_clipboard.py` 覆盖。
+- 原生测试检查当前文本客户端、TSM 文档、焦点及上屏。Chrome 测试检查 textarea、焦点和 compositionend。窗口定向测试已验证可以点击后直接提交“你”，仍缺豆包真实语音失败当次的提交记录。系统指针可见性已测到随按键由可见转为隐藏，Persona 中反复显隐的前后画面仍缺。
