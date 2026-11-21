@@ -59,6 +59,7 @@ class Engine:
         self.last_screen = None
         self.last_tick = self.clock()
         self.handoff_attempts = self.handoff_timeouts = 0
+        self.receiving_local_keydowns = self.stationary_moves_skipped = 0
         self.ignored_edge_requests = 0
         self.handoff_durations = collections.deque(maxlen=64)
         self.pending_moves_discarded = 0
@@ -320,6 +321,8 @@ class Engine:
         kind = event['type']
         if self.state in {'receiving', 'standby'}:
             if kind == 'key' and self.state == 'receiving' and not self.backend.local_keyboard_reclaims:
+                if event['down']:
+                    self.receiving_local_keydowns += 1
                 return
             if kind in {'key', 'button'}:
                 reclaim = event['down']
@@ -457,6 +460,9 @@ class Engine:
         else:
             blocker = 'away-from-connected-edge'
         return dict(blocker=blocker, engine_age_ms=round(max(0, now-self.last_tick)*1000),
+                    connected_peers=len(self.sessions), peer_available=self.peer_available,
+                    receiving_local_keydowns=self.receiving_local_keydowns,
+                    stationary_moves_skipped=self.stationary_moves_skipped,
                     physical_keys=len(self.backend.keys), physical_buttons=len(self.backend.buttons),
                     injected_keys=len(self.backend.injected_keys), injected_buttons=len(self.backend.injected_buttons),
                     attempts=self.handoff_attempts, timeouts=self.handoff_timeouts,
@@ -606,8 +612,13 @@ class Engine:
         screen = self.backend.screen_info()
         x, y = project((x+dx*speed, y+dy*speed), screen)
         bounds = self.backend.monitor_at((x, y)) if self.layout() else self.backend.bounds()
+        # Even a same-position Quartz mouseMoved can wake a cursor hidden by
+        # typing. Edge pressure still needs routing, and drags need delivery.
+        if (x, y) != self.remote_position or self.backend.injected_buttons:
+            self.backend.move(x, y)
+        else:
+            self.stationary_moves_skipped += 1
         self.remote_position = x, y
-        self.backend.move(x, y)
         layout = self.layout()
         candidates = []
         for side in self.edge_candidates((x, y), bounds):

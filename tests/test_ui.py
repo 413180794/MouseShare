@@ -208,3 +208,50 @@ def test_drag_layout_snaps_rejects_overlap_and_keeps_unsaved_remote_draft(window
     editor.applied(queued['layout'])
     assert not editor.dirty
     assert window.nav_group.button(4).text() == '屏幕布局'
+
+
+def test_remote_pointer_is_stable_while_typing_and_updates_on_changes(window, monkeypatch):
+    from PySide6.QtCore import QPoint, Qt
+    from mouseshare.pointer_ui import QCursor
+
+    ring = window.remote_pointer
+    ring.timer.stop()
+    window.demo = False
+    window.engine.state = 'receiving'
+    window.backend.running = True
+    pos = QPoint(135, 150)
+    monkeypatch.setattr(QCursor, 'pos', lambda: pos)
+    ring.refresh()
+    assert ring.isVisible()
+    assert ring.pos() == QPoint(115, 130)
+    calls = []
+    for method in ('move', 'update', 'setVisible'):
+        original = getattr(ring, method)
+        def record(*args, method=method, original=original):
+            calls.append(method)
+            return original(*args)
+        monkeypatch.setattr(ring, method, record)
+    for down in (True, True, False):
+        window.backend.local_keyboard_reclaims = False
+        window.engine.physical(dict(type='key', key=4, down=down))
+        ring.refresh()
+    assert calls == []
+    assert ring.testAttribute(Qt.WidgetAttribute.WA_MacAlwaysShowToolWindow)
+    pos.setX(-100)
+    ring.refresh()
+    assert ring.pos() == QPoint(-120, 130) and calls == ['move']
+    window.settings.set(pointer_color='#995511')
+    ring.refresh()
+    assert calls == ['move', 'update']
+    ring.refresh()
+    assert calls == ['move', 'update']
+    window.settings.set(remote_pointer=False)
+    ring.refresh()
+    assert not ring.isVisible()
+    window.settings.set(remote_pointer=True)
+    ring.refresh()
+    assert ring.isVisible()
+    window.engine.state = 'local'
+    ring.refresh()
+    assert not ring.isVisible()
+    window.demo = True

@@ -407,3 +407,11 @@ Mac／Windows 均已从上述同一提交的 CI 产物原位更新至 v0.7.5。M
 ### 自动化复核入口
 
 运行 `python -m pytest -q tests/test_engine.py tests/test_native.py tests/test_windows_edges.py tests/test_protocol.py tests/test_end_to_end.py tests/test_mesh.py`。在 macOS 检查真实 Quartz 对象的事件类型、左右标志与释放清理；在 Windows 检查 `KeyHook` 的普通／扩展扫描码、无扫描码回退、普通键重复和 Ctrl 不产生边缘压力。引擎测试刻意延后返回包，TLS 测试核对两侧 Ctrl 的完整事件顺序。这些测试可独立复跑。听写指示、麦克风和落字按上表现场记录。
+
+<a id="mac-receiver-cursor"></a>
+
+## v0.7.8 本地候选 · 在接收端 Mac 上打字时的指针
+
+[闪烁反馈](persona://task/todo_a163991db9c6e77b)。用 Windows 鼠标进入 Mac，在原应用的文本区输入，分开观察原生箭头或 I 形指针、MouseShare 彩色光圈。只操作 Mac 物理键盘时，两端应持续处在 sending／receiving，光圈应留在同一位置。文本应用可以按键隐藏原生指针，实际移动 Windows 鼠标应能正常恢复。[Apple 光标行为](https://developer.apple.com/documentation/appkit/nscursor/sethiddenuntilmousemoves(_:))
+
+两端的运行实例支持用 `--minimized --diagnostics` 开启本地计数。在指针静止且窗口未被遮挡或重新显示的一个打字区间，比较 Mac 的 `receiving_local_keydowns`、`pointer_ring_paints`、`stationary_moves_skipped` 及两端的 `recent_states`、`attempts`、`tap_interruptions`。按下计数应增加，定时轮询不应导致重绘。窗口暴露、初次显示和改色可正常重绘。采样不含键值。边界处按住 Mac 修饰键持续向外推，松开并再推一次仍可正常返回。关闭光圈设置后再测一次，以辨认原生指针的表现。

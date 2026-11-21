@@ -182,6 +182,11 @@ def test_mac_receiver_keyboard_passes_through_and_panic_still_releases(tmp_path,
     backend.running = True
     monkeypatch.setattr(backend, 'move', lambda x, y: None)
     engine.receive(dict(type='enter', edge='right', position=.5))
+    cursor_calls = []
+    for obj, name in [(backend, 'capture'), (backend, 'cursor_hidden'), (backend, 'move'),
+                      (backend._cursor_shield, 'set_enabled'), (Q, 'CGWarpMouseCursorPosition'),
+                      (Q, 'CGAssociateMouseAndMouseCursorPosition')]:
+        monkeypatch.setattr(obj, name, lambda *args, name=name: cursor_calls.append(name))
 
     def press(code, kind, flags=0):
         event = Q.CGEventCreateKeyboardEvent(None, code, kind != Q.kCGEventKeyUp)
@@ -202,6 +207,7 @@ def test_mac_receiver_keyboard_passes_through_and_panic_still_releases(tmp_path,
         assert press(code, kind, flags)
         assert engine.state == 'receiving'
     assert not backend.keys and engine.session.messages == [dict(type='entered')]
+    assert cursor_calls == []
     assert press(59, Q.kCGEventFlagsChanged, Q.kCGEventFlagMaskControl)
     assert press(58, Q.kCGEventFlagsChanged, Q.kCGEventFlagMaskAlternate | Q.kCGEventFlagMaskControl)
     assert engine.state == 'receiving'

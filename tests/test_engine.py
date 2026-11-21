@@ -578,3 +578,30 @@ def test_late_edge_request_cannot_split_a_ctrl_gesture(tmp_path, layout_enabled,
     source.receive(target.session.messages[-1])
     target.receive(source.session.messages[-1])
     assert source.state == target.state == 'local' and not source.backend.captured
+
+
+def test_stationary_remote_samples_preserve_cursor_and_still_route_at_edge(tmp_path):
+    target, _ = setup(tmp_path)
+    target.backend.local_keyboard_reclaims = False
+    target.receive(dict(type='enter', edge='right', position=.5))
+    entry = target.remote_position
+    target.backend.keys.add(225)
+    target.physical(dict(type='key', key=225, down=True))
+    target.remote_move(0, 0, 1)
+    assert target.backend.moves == [entry]
+    target.remote_move(-20, 0, 1)
+    edge = (0, entry[1])
+    assert target.backend.moves == [entry, edge]
+    target.remote_move(-1, 0, 1)
+    target.backend.keys.clear()
+    target.physical(dict(type='key', key=225, down=False))
+    target.remote_move(-1, 0, 1)
+    assert target.backend.moves == [entry, edge]
+    assert [m['type'] for m in target.session.messages] == ['entered', 'return']
+    assert target.state == 'receiving'
+    # Drag targets may rely on continuing drag events at a stationary edge.
+    target.backend.injected_buttons.add(1)
+    target.remote_move(-1, 0, 1)
+    assert target.backend.moves == [entry, edge, edge]
+    assert target.health()['stationary_moves_skipped'] == 3
+    assert target.health()['receiving_local_keydowns'] == 1

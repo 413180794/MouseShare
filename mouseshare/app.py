@@ -817,6 +817,7 @@ class MainWindow(QMainWindow):
             return
         import json
         report = {"version": __version__, "state": self.engine.state,
+                  "pointer_ring_paints": self.remote_pointer.paint_count,
                   "captured": self.backend.captured, "ready": self.backend.ready(),
                   "error": self.backend.error,
                   "captured_moves": getattr(self.backend, "captured_moves", 0),

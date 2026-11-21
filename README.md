@@ -8,7 +8,7 @@ Windows / macOS / Linux（X11）局域网鼠标键盘、剪贴板和文件共享
 
 **当前公开预览版为 v0.7.4。** v0.7.5 源码已修复 Windows 首次碰边／持续顶边漏触发，候选安装包处于发布草稿；GitHub 构建聚合状态核对完成后才能公开。详见[验收记录](docs/ACCEPTANCE.md#v075-windows-碰边漏触发离开后重试才生效)。
 
-本地 v0.7.7 候选修复了 Windows 单独按 Ctrl 时的修饰键转发和迟到的边缘回切请求。两端均需更新以验证完整修复。[Ctrl 听写双机验证](docs/ACCEPTANCE.md#windows-ctrl-dictation)。
+本地 v0.7.8 候选修复了接收端光圈在指针静止时反复重绘的问题，并保留上版的 Ctrl 转发修复。[Mac 本地键盘与指针验收](docs/ACCEPTANCE.md#mac-receiver-cursor)。
 
 自动测试覆盖真实 TLS 双端／三端通信和控制状态机；真实桌面交互、系统授权及具体游戏环境仍需按验收清单确认。Linux 暂无实体电脑验收，CI 使用隔离 Xvfb 验证。
 
