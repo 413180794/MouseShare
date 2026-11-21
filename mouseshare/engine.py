@@ -46,6 +46,7 @@ class Engine:
         self.auto_reason = self.error = ''
         self.route_edge = None
         self.input_epoch = 0
+        self.input_revision = 0
         self.last_position = self.remote_position = (0, 0)
         self.incoming_edge = 'left'
         self.handoff_side, self.handoff_ratio = settings.get('side'), 0.5
@@ -58,6 +59,7 @@ class Engine:
         self.last_screen = None
         self.last_tick = self.clock()
         self.handoff_attempts = self.handoff_timeouts = 0
+        self.ignored_edge_requests = 0
         self.handoff_durations = collections.deque(maxlen=64)
         self.pending_moves_discarded = 0
         self.health_transitions = collections.deque(maxlen=32)
@@ -331,6 +333,10 @@ class Engine:
             return
         if self.state in {'sending', 'pending'}:
             message = {k: v for k, v in event.items() if k not in {'x', 'y'} and not k.startswith('_')}
+            if kind in {'key', 'button'}:
+                self.input_revision += 1
+            elif kind == 'move' and supports(self.session, 'edge-input-v1'):
+                message['input_revision'] = self.input_revision
             if kind in {'move', 'scroll'}:
                 limit = 8192 if kind == 'move' else 100
                 for axis in ('dx', 'dy'):
@@ -381,6 +387,7 @@ class Engine:
 
     def begin(self, session, side, ratio, *, keep_capture=False, point=None):
         self.handoff_attempts += 1
+        self.input_revision += 1
         if not keep_capture:
             self.input_epoch += 1
             self.flow = uuid.uuid4().hex if supports(session, 'multi-v1') else None
@@ -453,6 +460,7 @@ class Engine:
                     physical_keys=len(self.backend.keys), physical_buttons=len(self.backend.buttons),
                     injected_keys=len(self.backend.injected_keys), injected_buttons=len(self.backend.injected_buttons),
                     attempts=self.handoff_attempts, timeouts=self.handoff_timeouts,
+                    ignored_edge_requests=self.ignored_edge_requests,
                     handoff_ms=list(self.handoff_durations), pending_moves_discarded=self.pending_moves_discarded,
                     edge_pressure_moves=getattr(self.backend, 'edge_pressure_moves', 0),
                     stationary_hook_moves=getattr(self.backend, 'stationary_hook_moves', 0),
@@ -521,6 +529,14 @@ class Engine:
         active = session is self.session or self.controller and self.participants.get(key) is session
         if not active or not self.flow_matches(message, session):
             return
+        # An edge reply can cross a later key press (or a complete double tap)
+        # in flight. Only the controller can tell if the triggering move is current.
+        if kind in {'route', 'return'} and 'input_revision' in message:
+            if (not self.controller or self.state != 'sending' or session is not self.session
+                    or message['input_revision'] != self.input_revision
+                    or self.backend.keys or self.backend.buttons):
+                self.ignored_edge_requests += 1
+                return
         if kind in {'release', 'return'}:
             ratio = message.get('position') if kind == 'return' else None
             layout = self.layout()
@@ -549,7 +565,7 @@ class Engine:
         elif self.state == 'receiving' and self.available:
             self.activity(message)
             if kind == 'move':
-                self.remote_move(message['dx'], message['dy'])
+                self.remote_move(message['dx'], message['dy'], message.get('input_revision'))
             elif kind == 'key':
                 code = message['key']
                 if self.settings.get('swap_ctrl_meta', False):
@@ -582,7 +598,7 @@ class Engine:
         self.participants[key] = destination
         self.begin(destination, message['edge'], ratio, keep_capture=True, point=mapped[2] if mapped else None)
 
-    def remote_move(self, dx, dy):
+    def remote_move(self, dx, dy, input_revision=None):
         if self.state != 'receiving':
             return
         speed = self.settings.get('sensitivity')
@@ -604,16 +620,23 @@ class Engine:
         if len(candidates) == 1 and not (self.backend.keys or self.backend.buttons
                                         or self.backend.injected_keys or self.backend.injected_buttons):
             side, ratio, target = candidates[0]
-            contact = (side, target[0] if target else '')
+            contact = (side, target[0] if target else '', input_revision)
             if self.route_edge != contact:
                 self.route_edge = contact
                 if layout and self.flow:
                     message = dict(type='route', edge=side, position=ratio, target=target[0])
                     if supports(self.session, 'monitors-v1'):
                         message['point'] = normalized((x, y), screen)
-                    self.send(message)
                 elif side == self.incoming_edge:
-                    self.send(dict(type='return', position=ratio))
+                    message = dict(type='return', position=ratio)
+                else:
+                    return
+                if input_revision is not None:
+                    message['input_revision'] = input_revision
+                self.send(message)
+                # Revised senders confirm both kinds of request with release
+                # (or standby). Legacy two-machine returns complete immediately.
+                if message['type'] == 'return' and input_revision is None:
                     self.release(False)
         else:
             self.route_edge = None

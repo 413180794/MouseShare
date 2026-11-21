@@ -17,6 +17,15 @@ from .base import MARKER, BaseBackend
 from .keymap import HID_TO_MAC, MAC_CODES
 from .mac_cursor import CursorShield
 
+# IOKit IOLLEvent.h NX_DEVICE*KEYMASK bits distinguish the two sides in
+# flagsChanged, even when releasing one Control while holding the other.
+MODIFIER_FLAGS = {
+    224: Q.kCGEventFlagMaskControl | 0x0001, 228: Q.kCGEventFlagMaskControl | 0x2000,
+    225: Q.kCGEventFlagMaskShift | 0x0002, 229: Q.kCGEventFlagMaskShift | 0x0004,
+    226: Q.kCGEventFlagMaskAlternate | 0x0020, 230: Q.kCGEventFlagMaskAlternate | 0x0040,
+    227: Q.kCGEventFlagMaskCommand | 0x0008, 231: Q.kCGEventFlagMaskCommand | 0x0010,
+}
+
 
 class MacBackend(BaseBackend):
     local_keyboard_reclaims = False
@@ -281,15 +290,13 @@ class MacBackend(BaseBackend):
         if code is None:
             return
         with self.inject_lock:
-            repeat = down and key in self.injected_keys and key < 224
+            repeat = down and key in self.injected_keys
+            if repeat and key in MODIFIER_FLAGS:
+                return  # Older senders may repeat a modifier while held.
             self.injected_keys.add(key) if down else self.injected_keys.discard(key)
             flags = 0
-            for keys, mask in [({224, 228}, Q.kCGEventFlagMaskControl),
-                               ({225, 229}, Q.kCGEventFlagMaskShift),
-                               ({226, 230}, Q.kCGEventFlagMaskAlternate),
-                               ({227, 231}, Q.kCGEventFlagMaskCommand)]:
-                if self.injected_keys & keys:
-                    flags |= mask
+            for held in self.injected_keys:
+                flags |= MODIFIER_FLAGS.get(held, 0)
             event = Q.CGEventCreateKeyboardEvent(None, code, down)
             Q.CGEventSetIntegerValueField(event, Q.kCGKeyboardEventAutorepeat, int(repeat))
             Q.CGEventSetFlags(event, flags)

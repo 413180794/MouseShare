@@ -30,6 +30,9 @@ def test_bad_frames(raw):
     {"type": "enter", "edge": "left", "position": -0.5},
     {"type": "return", "position": float("nan")},
     {"type": "return", "position": -0.1}, {"type": "return", "position": 1.1},
+    {"type": "return", "input_revision": True}, {"type": "return", "input_revision": -1},
+    {"type": "move", "dx": 1, "dy": 0, "input_revision": 2**53},
+    {"type": "key", "key": 224, "down": True, "input_revision": 1},
     {"type": "button", "button": 8, "down": True}, {"type": "execute", "command": "anything"},
 ])
 def test_input_validation(message):

@@ -447,6 +447,12 @@ def test_windows_builtin_keyboard_scan_and_missing_scan_fallback_preserve_repeat
     data = KeyHook(vkCode=0x41, scanCode=0x1e, flags=0x10, dwExtraInfo=0)
     backend.key_proc(0, 0x100, ctypes.addressof(data))
     assert len(events) == 6
+    # Num Lock has an extended flag but our HID table uses the base scan.
+    monkeypatch.setattr(U, 'MapVirtualKeyW', lambda vk, mode: 0x45)
+    for msg in (0x100, 0x101):
+        data = KeyHook(vkCode=0x90, scanCode=0, flags=1)
+        backend.key_proc(0, msg, ctypes.addressof(data))
+    assert events[6:] == [dict(type='key', key=83, down=down) for down in (True, False)]
 
 
 @pytest.mark.skipif(sys.platform != 'darwin', reason='Quartz repeat metadata')
@@ -521,3 +527,60 @@ def test_windows_shield_reuses_hidden_surfaces_and_rebuilds_for_display_changes(
     surface.set_enabled(False)
     assert not surface.panels and not surface.timer.isActive()
     app.processEvents()
+
+
+@pytest.mark.parametrize('ctrl', [224, 228])
+def test_captured_solo_ctrl_forwards_only_transitions(ctrl):
+    from mouseshare.input.base import BaseBackend
+
+    events = []
+    backend = BaseBackend(events.append)
+    backend.switch_shortcut_enabled = backend.sharing_shortcuts_enabled = True
+    backend.capture(True)
+    for down in (True, True, True, False, True, False):
+        assert backend.physical(dict(type='key', key=ctrl, down=down))
+    assert events == [dict(type='key', key=ctrl, down=down) for down in (True, False) * 2]
+    assert not backend.keys and backend.captured
+
+
+@pytest.mark.skipif(sys.platform != 'darwin', reason='Quartz modifier event flags')
+def test_mac_injected_ctrl_transitions_match_quartz_and_keep_sides(monkeypatch):
+    from mouseshare.input.macos import MacBackend, Q
+
+    backend = MacBackend(lambda e: True)
+    events = []
+    monkeypatch.setattr(backend, 'post', events.append)
+    ctrl = Q.kCGEventFlagMaskControl
+    left, right = 0x0001, 0x2000
+    for key in (224, 228):
+        backend.key(key, True)
+        backend.key(key, True)  # Held-key repeat, including from older senders.
+    backend.key(224, False)
+    backend.key(228, False)
+    backend.key(224, True)
+    backend.release_all()  # Disconnection while held.
+    backend.key(224, True)
+    backend.key(224, False)
+    assert [(Q.CGEventGetType(e), Q.CGEventGetIntegerValueField(e, Q.kCGKeyboardEventKeycode),
+             Q.CGEventGetFlags(e) & (ctrl | left | right)) for e in events] == [
+        (Q.kCGEventFlagsChanged, code, flags) for code, flags in [
+            (59, ctrl | left), (62, ctrl | left | right), (59, ctrl | right), (62, 0),
+            (59, ctrl | left), (59, 0), (59, ctrl | left), (59, 0)]]
+    assert not backend.injected_keys
+
+
+@pytest.mark.skipif(sys.platform != 'win32', reason='Win32 low-level keyboard hook')
+@pytest.mark.parametrize('vk, scan, extended, hid', [
+    (0xA2, 0x1D, 0, 224), (0xA3, 0x1D, 1, 228), (0x11, 0, 1, 228)])
+def test_windows_ctrl_callback_preserves_side_and_edge_counters(vk, scan, extended, hid):
+    from mouseshare.input.windows import KeyHook, WindowsBackend
+
+    events = []
+    backend = WindowsBackend(events.append)
+    backend.capture(True)
+    backend.switch_shortcut_enabled = backend.sharing_shortcuts_enabled = True
+    for msg in (0x100, 0x100, 0x101, 0x104, 0x105):
+        data = KeyHook(vkCode=vk, scanCode=scan, flags=extended | (0x80 if msg & 1 else 0))
+        assert backend.key_proc(0, msg, ctypes.addressof(data)) == 1
+    assert events == [dict(type='key', key=hid, down=down) for down in (True, False) * 2]
+    assert backend.captured and not backend.keys and backend.edge_pressure_moves == backend.captured_moves == 0

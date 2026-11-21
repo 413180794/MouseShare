@@ -118,3 +118,43 @@ def test_fast_repeated_tls_handoffs_keep_correct_entry_and_release_every_cycle(t
         target.stop()
         a.stop()
         b.stop()
+
+
+def test_windows_ctrl_hold_and_double_tap_share_one_tls_flow(tmp_path, monkeypatch):
+    source, a = make_node(tmp_path/'windows', 'Windows', 'right')
+    target, b = make_node(tmp_path/'mac', 'Mac', 'left')
+    observed = []
+    inject = target.backend.key
+
+    def record(key, down):
+        inject(key, down)
+        observed.append((key, down))
+
+    monkeypatch.setattr(target.backend, 'key', record)
+    try:
+        a.connect('127.0.0.1', b.port, b.identity.id)
+        wait_for(lambda: source.peer_available and target.peer_available)
+        source.enqueue(dict(type='move', x=1919, y=500, dx=5, dy=0))
+        wait_for(lambda: source.state == 'sending' and target.state == 'receiving')
+        flow = source.flow
+        for ctrl in (224, 228):
+            for down in (True, True, True):
+                assert source.backend.physical(dict(type='key', key=ctrl, down=down))
+            wait_for(lambda: target.backend.injected_keys == {ctrl})
+            source.backend.physical(dict(type='move', x=0, y=0, dx=-40, dy=0))
+            wait_for(lambda: target.remote_position[0] == 0)
+            for down in (False, True, False, True, False):
+                assert source.backend.physical(dict(type='key', key=ctrl, down=down))
+        expected = [(ctrl, down) for ctrl in (224, 228) for down in (True, False) * 3]
+        wait_for(lambda: len(observed) >= len(expected))
+        assert observed == expected and not target.backend.injected_keys
+        assert source.state == 'sending' and target.state == 'receiving'
+        assert source.backend.captured and source.flow == target.flow == flow
+        source.enqueue(dict(type='move', x=0, y=0, dx=-1, dy=0))
+        wait_for(lambda: source.state == target.state == 'local')
+        assert not source.backend.captured and source.handoff_attempts == 1
+    finally:
+        source.stop()
+        target.stop()
+        a.stop()
+        b.stop()

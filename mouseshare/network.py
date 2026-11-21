@@ -165,7 +165,8 @@ class Session:
 
     def authenticate(self):
         local = self.owner.identity.hello(self.owner.settings.get("name"))
-        local.update(features=["sharing-v1", "multi-v1", "layout-v1", "file-offer-v1", "monitors-v1"],
+        local.update(features=["sharing-v1", "multi-v1", "layout-v1", "file-offer-v1", "monitors-v1",
+                               "edge-input-v1"],
                      port=self.owner.port, screen=self.owner.screen_provider())
         # Commit before revealing either random nonce. This prevents a middleman
         # choosing its nonce after seeing the other side's SAS input.

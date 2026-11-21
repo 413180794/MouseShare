@@ -374,3 +374,36 @@ Mac／Windows 均已从上述同一提交的 CI 产物原位更新至 v0.7.5。M
 6. 检查触控板惯性时，在 Mac 上快速滚动并抬手，趁页面仍在滑动用 Windows 鼠标跨入。余下惯性应保持接收。在 Windows 普通窗口和开启了全屏保护的全屏应用之间分别验证：普通焦点切换保持共享，命中游戏保护则收回。最后退出活动对端，确认源端光标恢复、按键无残留。
 
 需要现场证据时，先退出常驻实例，再用 --diagnostics 启动两端。Mac 的可执行文件为 /Applications/MouseShare.app/Contents/MacOS/MouseShare。两端分别在 ~/Library/Application Support/MouseShare/input-health.json 和 %LOCALAPPDATA%\MouseShare\input-health.json 查看状态与计数。记录触发时间、手上操作和两端状态；该快照不保存键值或鼠标轨迹。
+
+<a id="windows-ctrl-dictation"></a>
+
+## v0.7.7 本地候选 · Windows 键盘的 Control 与 Mac 听写
+
+[本次反馈](persona://task/todo_42c12bf344bfd385)使用的是 Windows 键盘。[上次反馈](persona://task/todo_bb560c5a3231151c)使用的是 Mac 本地键盘，修复基线为 `4c01b29d`。
+
+### 事件路径与复现
+
+- Windows 的 `WindowsBackend.key_proc` 从低级键盘钩子读取按下、抬起和扩展位。左／右 Ctrl 的扫描码为 `1D`／`E0 1D`，发送 HID 224／228。旧版在扫描码缺失、虚拟键为通用 Control 时，回退映射可能丢掉右侧扩展位。单独 Ctrl 在 `BaseBackend.physical` 中没有绑定命令。切换需要 Ctrl+Alt+空格，紧急收回需要 Ctrl+Alt+Esc。Windows 的边缘压力在鼠标原始移动路径计算。[Win32 钩子字段](https://learn.microsoft.com/en-us/windows/win32/api/winuser/ns-winuser-kbdllhookstruct) · [Windows 键盘消息与重复按下](https://learn.microsoft.com/en-us/windows/win32/inputdev/wm-keydown)
+- 回切用两个引擎即可复现。Mac 先处理到达返回边的向外移动，Windows 在回切消息送达前按住 Ctrl，或已完成一次按下和松开。旧版 `Engine.receive`／`route` 仍执行旧请求，Windows 释放捕获并把指针移回。无布局的接收端甚至在得到源端确认前就释放了控制。布局开／关、Ctrl 仍按住／已松开共四种次序均在基线重现。若指针静止且没有在途的边缘请求，单独 Ctrl 无法发起边缘回切。用户反馈当时的双机记录缺失，无法确认每一次跳回都符合这个时序。
+- 两端均为候选时，源端给移动附上当前输入序号。新的按键或按钮事件更新序号。接收端沿原连接回传触发移动的序号，保留控制直至源端确认。源端忽略过期请求及按键仍按住时的请求。松开后，下一次真正向外推动即可返回。旧端继续使用原协议。紧急收回、游戏保护及断开仍能释放输入。
+- Mac 上 `MacBackend.key` 创建的 Control 本来就是 Quartz `flagsChanged`。旧代码随后覆写 flags，左右 Ctrl 均只剩 `0x40000`，还会把已按住修饰键的重复 down 再发一次。候选为左 Ctrl 保留 `0x40001`、右 Ctrl 保留 `0x42000`（仅列 Control 相关位）。一次长按只有一次按下和一次抬起，双击则保留两对。事件带 MouseShare 标记，回到本机监听回调时直接交还系统。普通字母保持自动重复。听写如何识别该手势取决于目标端实际设置及输入法。[Apple 修饰键事件](https://developer.apple.com/documentation/appkit/nsresponder/flagschanged%28with%3A%29) · [Apple 左右修饰位定义](https://github.com/apple-oss-distributions/IOHIDFamily/blob/main/IOHIDSystem/IOKit/hidsystem/IOLLEvent.h)
+
+### 双机实测表
+
+在 Windows 10/11 x64 与 Apple Silicon Mac 上退出旧实例，分别启动同一提交的 0.7.7 候选，核对两端版本、配对和屏幕相接方向。Mac 检查辅助功能与输入监控。记录系统版本、使用的听写软件、已选快捷键、键盘左／右侧限制和「交换 Ctrl 与 ⌘ / Win」状态。验证 Windows Ctrl 时在 Mac 关闭交换；开启交换时 Windows Ctrl 会映射为 Command。关闭游戏模式，在普通窗口中测试。
+
+在「系统设置 → 键盘 → 听写」打开听写，核对麦克风、语言和快捷键。以 Mac 本地键盘在「文本编辑」的空白文档做一次基线，说一句短语并确认落字。如果使用第三方按住说话，在该软件中核对并验证其长按绑定。只把本机已能触发的手势计入远端语音的分母。记录不适用的手势及原因。[Apple 听写及快捷键设置](https://support.apple.com/zh-cn/guide/mac-help/mh40584/mac)
+
+| 操作 | 判定与记录 |
+| --- | --- |
+| 用 Windows 鼠标跨入 Mac，点击文档中央。双手离开 Mac 键盘和触控板。保持鼠标静止，用 Windows 左、右 Ctrl 各单按、松开，再分别按住 5 秒后松开。 | 逐次记录 Windows 显示正在控制、Mac 显示正在接收。单按只按该绑定的定义判定。按住期指针留在 Mac，松开后可正常输入字母，Ctrl 无残留。 |
+| 对本地基线已通过的双击绑定，用对应侧 Windows Ctrl 连按两次并松开，说一句短语。每轮结束听写，再做下一轮，共 10 轮。 | 分别记录听写指示出现次数、文字进入 Mac 文档次数、意外回切次数。后两次单击之间留足间隔作为反例，与本机基线对照。 |
+| 对已配置按住说话的系统或应用，Windows Ctrl 按住 3–5 秒，说出短语再松开；另做一次只按住、全程静止。 | 启动和停止时机与本机基线一致。记录文字落点和控制状态；单次长按不应变成多次触发。 |
+| 在 Mac 返回边附近重复双击。再按住 Windows Ctrl，向 Windows 推到边缘，停住，原地松开。最后重新向外推一次。另在向外推动的同时开始按 Ctrl，重复 10 次。 | 已在 Mac 接收状态且 Ctrl 按住时应保持接收。松开本身无回切，新向外移动可立即返回。竞态试验记录先后顺序；若回切早于 Ctrl 按下，该轮单独计数。 |
+| 重新进入 Mac，按 Ctrl+Alt+空格，再分别测试 Ctrl+Alt+Esc、Mac 本地鼠标主动接管、按住 Ctrl 时断开连接。重新连接并打字。 | 显式收回应成功，断开后两端恢复本机控制、无 Ctrl 残留。苹果键盘打字仍按上一节复测。 |
+
+如遇跳回，以 `--diagnostics` 启动两端。对齐触发时间和两端版本，保存事前／事后 `input-health.json`（路径见上一节）。检查 `state`、`captured`、`physical_keys`、`injected_keys`、`edge_pressure_moves`、`timeouts` 和 Windows 的 `ignored_edge_requests`。最后一个计数增加表示源端曾忽略回切请求。边缘压力计数仅覆盖 Windows 本机模式的原始碰边补偿。健康快照不会记录具体键值，也可能漏过双击中的瞬时状态。实体听写通过须同时记录手势、听写界面、文字落点和指针所有权。
+
+### 自动化复核入口
+
+运行 `python -m pytest -q tests/test_engine.py tests/test_native.py tests/test_windows_edges.py tests/test_protocol.py tests/test_end_to_end.py tests/test_mesh.py`。在 macOS 检查真实 Quartz 对象的事件类型、左右标志与释放清理；在 Windows 检查 `KeyHook` 的普通／扩展扫描码、无扫描码回退、普通键重复和 Ctrl 不产生边缘压力。引擎测试刻意延后返回包，TLS 测试核对两侧 Ctrl 的完整事件顺序。这些测试可独立复跑。听写指示、麦克风和落字按上表现场记录。

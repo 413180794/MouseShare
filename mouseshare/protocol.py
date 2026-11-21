@@ -67,6 +67,9 @@ def valid_input(message):
     if 'flow' in message and not token('flow'):
         return False
     kind = message.get("type")
+    if 'input_revision' in message and (kind not in {'move', 'return', 'route'}
+            or type(message['input_revision']) is not int or not 0 <= message['input_revision'] < 2**53):
+        return False
     if kind == 'screen':
         from .displays import validate_screen
         return bool(validate_screen(message.get('screen')))

@@ -8,7 +8,7 @@ Share a keyboard, mouse, clipboard and files between **Windows, macOS and Linux 
 
 **The current public preview is v0.7.4.** The v0.7.5 source fixes missed Windows edge crossings on the first sample or while pushing against a clamped edge. Its candidate packages remain in a release draft while GitHub's aggregate build status is being reconciled. See the [acceptance record](docs/ACCEPTANCE.md#v075-windows-碰边漏触发离开后重试才生效).
 
-The local v0.7.6 candidate keeps the Windows mouse on a receiving Mac while you type on its keyboard. [Investigation and two-computer verification](docs/ACCEPTANCE.md#mac-receiver-keyboard).
+The local v0.7.7 candidate preserves left/right Control gestures from Windows and rejects edge returns overtaken by keyboard input. Update both peers to test the full fix. [Two-computer Dictation checks](docs/ACCEPTANCE.md#windows-ctrl-dictation).
 
 Automated tests cover authenticated two/three-node TLS peers and ownership recovery. Real desktop interaction, OS permissions and individual games require acceptance on your devices. Linux is tested with isolated Xvfb displays; no physical Linux computer was available.
 

@@ -351,7 +351,9 @@ class WindowsBackend(BaseBackend):
                     if key is None:
                         # Some firmware / keyboard layouts omit a scan code.
                         # Prefer the physical code, then ask Windows for its VK mapping.
-                        key = WIN_SCANS.get(U.MapVirtualKeyW(data.vkCode, 4))
+                        mapped = U.MapVirtualKeyW(data.vkCode, 4)
+                        extended = mapped | (0xE000 if data.flags & 1 else 0)
+                        key = WIN_SCANS.get(extended, WIN_SCANS.get(mapped))
                     if key and self.physical({"type": "key", "key": key,
                                               "down": msg in (0x0100, 0x0104)}):
                         return 1

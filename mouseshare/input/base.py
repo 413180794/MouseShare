@@ -37,6 +37,8 @@ class BaseBackend:
         self.last_local = time.monotonic()
         if event["type"] == "key":
             key, down = event["key"], event["down"]
+            if self.captured and 224 <= key <= 231 and down and key in self.keys:
+                return True  # A held modifier has no typematic transitions to forward.
             if down:
                 self.keys.add(key)
             else:

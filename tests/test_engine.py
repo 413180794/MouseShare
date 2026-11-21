@@ -524,3 +524,57 @@ def test_coalesced_reversal_preserves_latest_outward_direction(tmp_path):
     assert event['dx'] == 0
     engine.physical(event)
     assert engine.state == 'pending' and engine.health()['attempts'] == 1
+
+
+@pytest.mark.parametrize('layout_enabled', [False, True])
+@pytest.mark.parametrize('already_released', [False, True])
+def test_late_edge_request_cannot_split_a_ctrl_gesture(tmp_path, layout_enabled, already_released):
+    from mouseshare.topology import Rect
+
+    source, _ = setup(tmp_path / 'windows')
+    target, _ = setup(tmp_path / 'mac')
+    a, b = 'a' * 64, 'b' * 64
+    for node, own, peer in [(source, a, b), (target, b, a)]:
+        node.local_id = own
+        node.session.peer_id = peer
+        node.session.peer_features = ['multi-v1', 'edge-input-v1']
+        node.sessions[peer] = node.session
+        node.availability[peer] = True
+        node.backend.emit = node.physical
+        if layout_enabled:
+            node.settings.set(desktop_layout=dict(enabled=True, revision=1, author=a, nodes={
+                a: Rect(0, 0, 320, 180).data(), b: Rect(320, 0, 320, 180).data()}))
+
+    source.begin(source.session, 'right', .5)
+    target.receive(source.session.messages[-1])
+    source.receive(target.session.messages[-1])
+    flow = source.flow
+
+    def push_out():
+        source.backend.physical(dict(type='move', x=0, y=500, dx=-20, dy=0))
+        target.receive(source.session.messages[-1])
+
+    def ctrl(down):
+        assert source.backend.physical(dict(type='key', key=224, down=down))
+        target.receive(source.session.messages[-1])
+
+    push_out()
+    delayed = target.session.messages[-1]
+    ctrl(True)
+    if already_released:
+        ctrl(False)
+    source.receive(delayed)
+    assert source.health()['ignored_edge_requests'] == 1
+    assert source.state == 'sending' and target.state == 'receiving'
+    assert source.flow == target.flow == flow and source.backend.captured
+    if not already_released:
+        assert target.backend.injected_keys == {224}
+        before = len(target.session.messages)
+        push_out()
+        assert len(target.session.messages) == before
+        ctrl(False)
+    assert not source.backend.keys and not target.backend.injected_keys
+    push_out()  # A new outward push at the same pixel may return immediately.
+    source.receive(target.session.messages[-1])
+    target.receive(source.session.messages[-1])
+    assert source.state == target.state == 'local' and not source.backend.captured
