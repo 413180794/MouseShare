@@ -35,7 +35,7 @@ class MacBackend(BaseBackend):
         super().__init__(emit)
         self.tap = None
         self.started = threading.Event()
-        self._flags = 0
+        self.is_receiving = lambda: False
         self._capture_lock = threading.RLock()
         self._mouse_detached = False
         self._anchor = None
@@ -224,6 +224,14 @@ class MacBackend(BaseBackend):
             return event
         try:
             if kind in (Q.kCGEventKeyDown, Q.kCGEventKeyUp, Q.kCGEventFlagsChanged):
+                # A text service may post a virtual paste chord. Leave its
+                # events intact, even when our native file-paste shortcut is armed.
+                if (self.is_receiving() and not self.captured
+                        and Q.CGEventGetIntegerValueField(event, Q.kCGEventSourceUnixProcessID) > 0
+                        and Q.CGEventGetIntegerValueField(event, Q.kCGEventSourceStateID)
+                        != Q.kCGEventSourceStateHIDSystemState):
+                    trace.record('software_key_passthrough')
+                    return event
                 code = Q.CGEventGetIntegerValueField(event, Q.kCGKeyboardEventKeycode)
                 key = MAC_CODES.get(code)
                 if key is None:
@@ -234,7 +242,15 @@ class MacBackend(BaseBackend):
                             226: Q.kCGEventFlagMaskAlternate, 230: Q.kCGEventFlagMaskAlternate,
                             227: Q.kCGEventFlagMaskCommand, 231: Q.kCGEventFlagMaskCommand,
                             57: Q.kCGEventFlagMaskAlphaShift}.get(key, 0)
-                    down = bool(Q.CGEventGetFlags(event) & mask) and key not in self.keys
+                    flags = Q.CGEventGetFlags(event)
+                    down = bool(flags & mask)
+                    if key in MODIFIER_FLAGS:
+                        side = MODIFIER_FLAGS[key] & ~mask
+                        opposite = MODIFIER_FLAGS[key ^ 4] & ~mask
+                        if flags & (side | opposite):
+                            down = bool(flags & side)
+                        elif down:
+                            down = key not in self.keys
                     # Caps Lock toggles a state; send a complete press on either transition.
                     if key == 57:
                         captured = self.physical({"type": "key", "key": key, "down": True})
@@ -310,24 +326,32 @@ class MacBackend(BaseBackend):
             self.post(event)
 
     def button(self, button, down):
+        point = Q.CGEventGetLocation(Q.CGEventCreate(None))
+        self.button_at(button, down, (point.x, point.y))
+
+    def button_at(self, button, down, position):
+        # WindowServer can still report the position before the queued move.
+        # A remote click belongs at the position from the same input stream.
         with self.inject_lock:
-            point = Q.CGEventGetLocation(Q.CGEventCreate(None))
+            x, y = position
             kind = {1: (Q.kCGEventLeftMouseDown, Q.kCGEventLeftMouseUp),
                     2: (Q.kCGEventRightMouseDown, Q.kCGEventRightMouseUp)}.get(
                         button, (Q.kCGEventOtherMouseDown, Q.kCGEventOtherMouseUp))[0 if down else 1]
-            event = Q.CGEventCreateMouseEvent(None, kind, point, button - 1)
+            event = Q.CGEventCreateMouseEvent(None, kind, position, button - 1)
             # Quartz clients use click-state to recognize double and triple clicks.
             import time
             now = time.monotonic()
             if down:
                 last_time, last_button, last_point, count = getattr(self, "_click", (0, 0, (0, 0), 0))
-                close = abs(point.x - last_point[0]) + abs(point.y - last_point[1]) < 8
+                close = abs(x - last_point[0]) + abs(y - last_point[1]) < 8
                 count = count + 1 if button == last_button and now - last_time < 0.45 and close else 1
-                self._click = (now, button, (point.x, point.y), count)
+                self._click = (now, button, position, count)
             count = getattr(self, "_click", (0, 0, (0, 0), 1))[3]
             Q.CGEventSetIntegerValueField(event, Q.kCGMouseEventClickState, count)
             self.post(event)
-            trace.record('post_button', x=point.x, y=point.y, down=down)
+            if trace.path is not None:
+                trace.record('post_button', x=x, y=y, down=down,
+                             ctrl=bool(Q.CGEventGetFlags(event) & Q.kCGEventFlagMaskControl))
             self.injected_buttons.add(button) if down else self.injected_buttons.discard(button)
 
     def scroll(self, dx, dy):

@@ -1,6 +1,7 @@
 """Qt desktop control panel. All data-plane input handling runs off the GUI thread."""
 import argparse
 import ctypes
+import json
 import os
 import platform
 import socket
@@ -108,6 +109,8 @@ class MainWindow(QMainWindow):
         self.bridge.auxiliary.connect(self.engine_event)
         self.backend = create_backend(self.engine.enqueue)
         self.engine.backend = self.backend
+        if sys.platform == 'darwin' and not demo:
+            self.backend.is_receiving = lambda: self.engine.state == 'receiving'
         self.network = Network(identity, settings, self.bridge.pair.emit,
                                lambda s: self.engine.enqueue({"type": "connected", "session": s}),
                                lambda s, m: self.engine.enqueue({"type": "network", "session": s, "message": m}),
@@ -817,7 +820,6 @@ class MainWindow(QMainWindow):
         # Opt-in local health snapshot, without keys, pointer paths or peer IDs.
         if self.demo or not (getattr(self, 'diagnostics_requested', False) or self.settings.get("diagnostics", False)):
             return
-        import json
         report = {"version": __version__, "state": self.engine.state,
                   "pointer_ring_paints": self.remote_pointer.paint_count,
                   "captured": self.backend.captured, "ready": self.backend.ready(),
@@ -1036,6 +1038,8 @@ def main():
             backend = create_backend(lambda event: True)
             assert backend.bounds()[2] > 0
             assert isinstance(backend.permissions(), bool)
+            if sys.platform == 'darwin':
+                print(json.dumps(backend.permission_status()), flush=True)
         # Fail packaging if the translation catalog was omitted or is unreadable.
         settings_language = language()
         for preference, expected in [('en', 'Preferences'), ('zh_CN', '共享设置')]:

@@ -49,6 +49,8 @@ class Engine:
         self.input_epoch = 0
         self.input_revision = 0
         self.last_position = self.remote_position = (0, 0)
+        self.posted_position = self.remote_position
+        self.typing_until = 0
         self.incoming_edge = 'left'
         self.handoff_side, self.handoff_ratio = settings.get('side'), 0.5
         self.pending_since = self.last_auto = 0
@@ -329,6 +331,8 @@ class Engine:
             if kind == 'key' and self.state == 'receiving' and not self.backend.local_keyboard_reclaims:
                 if event['down']:
                     self.receiving_local_keydowns += 1
+                    if event['key'] < 224:
+                        self.typing_until = self.clock() + 0.15
                 return
             if kind in {'key', 'button'}:
                 reclaim = event['down']
@@ -419,6 +423,8 @@ class Engine:
     def tick(self):
         now = self.clock()
         self.last_tick = now
+        if self.state == 'receiving' and self.remote_position != self.posted_position and now >= self.typing_until:
+            self.post_remote_position()
         if now-self.last_auto > 0.5:
             self.last_auto = now
             if self.state == 'local' and (self.backend.keys or self.backend.buttons):
@@ -535,7 +541,8 @@ class Engine:
             self.remote_position = (native(message['point'], screen) if message.get('point')
                                     and supports(session, 'monitors-v1') else
                                     project(entry_point(self.incoming_edge, message['position'], self.backend.bounds()), screen))
-            self.backend.move(*self.remote_position)
+            self.typing_until = 0
+            self.post_remote_position()
             self.input_epoch += 1
             self.state, self.route_edge = 'receiving', None
             self.send({'type': 'entered'})
@@ -586,8 +593,12 @@ class Engine:
                     code = {224: 227, 227: 224, 228: 231, 231: 228}.get(code, code)
                 self.backend.key(code, message['down'])
             elif kind == 'button':
-                self.backend.button(message['button'], message['down'])
+                if self.remote_position != self.posted_position:
+                    self.post_remote_position()
+                self.backend.button_at(message['button'], message['down'], self.remote_position)
             elif kind == 'scroll':
+                if self.remote_position != self.posted_position:
+                    self.post_remote_position()
                 self.backend.scroll(message['dx'], message['dy'])
 
     def route(self, message, session):
@@ -612,6 +623,10 @@ class Engine:
         self.participants[key] = destination
         self.begin(destination, message['edge'], ratio, keep_capture=True, point=mapped[2] if mapped else None)
 
+    def post_remote_position(self):
+        self.backend.move(*self.remote_position)
+        self.posted_position = self.remote_position
+
     def remote_move(self, dx, dy, input_revision=None):
         if self.state != 'receiving':
             return
@@ -624,11 +639,16 @@ class Engine:
         bounds = self.backend.monitor_at((x, y)) if self.layout() else self.backend.bounds()
         # Even a same-position Quartz mouseMoved can wake a cursor hidden by
         # typing. Edge pressure still needs routing, and drags need delivery.
-        if (x, y) != self.remote_position or self.backend.injected_buttons:
-            self.backend.move(x, y)
+        self.remote_position = x, y
+        distance = max(abs(x - self.posted_position[0]), abs(y - self.posted_position[1]))
+        if self.backend.injected_buttons or distance and (distance > 1 or self.clock() >= self.typing_until):
+            self.post_remote_position()
+        elif distance:
+            # Keep the exact target. A reversal cancels jitter, further motion,
+            # a click, or the end of the typing window delivers a fine adjustment.
+            trace.record('typing_move_deferred', x=x, y=y)
         else:
             self.stationary_moves_skipped += 1
-        self.remote_position = x, y
         layout = self.layout()
         candidates = []
         for side in self.edge_candidates((x, y), bounds):

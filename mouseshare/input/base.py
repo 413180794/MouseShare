@@ -81,6 +81,9 @@ class BaseBackend:
     def cursor_hidden(self, hidden):
         self.cursor_is_hidden = bool(hidden)
 
+    def button_at(self, button, down, position):
+        self.button(button, down)
+
     def focus_token(self):
         return None
 

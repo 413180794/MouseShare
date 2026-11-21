@@ -605,3 +605,34 @@ def test_stationary_remote_samples_preserve_cursor_and_still_route_at_edge(tmp_p
     assert target.backend.moves == [entry, edge, edge]
     assert target.health()['stationary_moves_skipped'] == 3
     assert target.health()['receiving_local_keydowns'] == 1
+
+
+def test_typing_defers_jitter_preserves_fine_motion_and_clicks(tmp_path):
+    target, now = setup(tmp_path)
+    target.backend.local_keyboard_reclaims = False
+    target.receive(dict(type='enter', edge='right', position=.5))
+    x, y = target.remote_position
+    target.physical(dict(type='key', key=4, down=True))
+    target.remote_move(1, 0)
+    target.remote_move(-1, 0)
+    assert target.backend.moves == [(x, y)]
+    target.remote_move(.5, 0)
+    target.remote_move(1, 0)
+    assert target.backend.moves[-1] == (x+1.5, y)
+    target.remote_move(0, 1)
+    assert target.backend.moves[-1] == (x+1.5, y)
+    now[0] += .16
+    target.tick()
+    assert target.backend.moves[-1] == (x+1.5, y+1)
+    target.physical(dict(type='key', key=4, down=True))
+    target.remote_move(-1, 0)
+    target.receive(dict(type='button', button=1, down=True))
+    assert target.backend.moves[-1] == (x+.5, y+1)
+    target.remote_move(1, 0)
+    assert target.backend.moves[-1] == (x+1.5, y+1)
+    target.receive(dict(type='button', button=1, down=False))
+    target.remote_move(.25, 0)
+    target.release(False)
+    target.receive(dict(type='enter', edge='right', position=.5))
+    target.remote_move(1, 0)
+    assert target.backend.moves[-1] == (x+1, y)
