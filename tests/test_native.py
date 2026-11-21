@@ -172,6 +172,63 @@ def test_mac_capture_forwards_delta_and_keeps_the_handoff_edge(monkeypatch):
     assert association == [False, True]
 
 
+@pytest.mark.skipif(sys.platform != 'darwin', reason='Quartz event tap')
+def test_mac_receiver_keyboard_passes_through_and_panic_still_releases(tmp_path, monkeypatch):
+    from test_engine import setup
+    from mouseshare.input.macos import Q, MacBackend
+
+    engine, _ = setup(tmp_path)
+    backend = engine.backend = MacBackend(engine.enqueue)
+    backend.running = True
+    monkeypatch.setattr(backend, 'move', lambda x, y: None)
+    engine.receive(dict(type='enter', edge='right', position=.5))
+
+    def press(code, kind, flags=0):
+        event = Q.CGEventCreateKeyboardEvent(None, code, kind != Q.kCGEventKeyUp)
+        Q.CGEventSetFlags(event, flags)
+        result = backend.callback(None, kind, event, None)
+        while engine.events:
+            engine.handle(engine.events.popleft())
+        return result is event
+
+    # A, repeat, key-up, then Command+Tab (an ordinary application switch).
+    for code, kind, flags in [
+        (0, Q.kCGEventKeyDown, 0), (0, Q.kCGEventKeyDown, 0), (0, Q.kCGEventKeyUp, 0),
+        (55, Q.kCGEventFlagsChanged, Q.kCGEventFlagMaskCommand),
+        (48, Q.kCGEventKeyDown, Q.kCGEventFlagMaskCommand),
+        (48, Q.kCGEventKeyUp, Q.kCGEventFlagMaskCommand), (55, Q.kCGEventFlagsChanged, 0),
+        (57, Q.kCGEventFlagsChanged, Q.kCGEventFlagMaskAlphaShift),
+    ]:
+        assert press(code, kind, flags)
+        assert engine.state == 'receiving'
+    assert not backend.keys and engine.session.messages == [dict(type='entered')]
+    assert press(59, Q.kCGEventFlagsChanged, Q.kCGEventFlagMaskControl)
+    assert press(58, Q.kCGEventFlagsChanged, Q.kCGEventFlagMaskAlternate | Q.kCGEventFlagMaskControl)
+    assert engine.state == 'receiving'
+    assert not press(53, Q.kCGEventKeyDown)
+    assert engine.state == 'local' and engine.session.messages[-1] == dict(type='release')
+
+
+@pytest.mark.skipif(sys.platform != 'darwin', reason='Quartz scroll phases')
+def test_mac_receiver_ignores_scroll_momentum_but_wheel_reclaims(tmp_path, monkeypatch):
+    from test_engine import setup
+    from mouseshare.input.macos import Q, MacBackend
+
+    engine, _ = setup(tmp_path)
+    backend = engine.backend = MacBackend(engine.enqueue)
+    backend.running = True
+    monkeypatch.setattr(backend, 'move', lambda x, y: None)
+    engine.receive(dict(type='enter', edge='right', position=.5))
+    monkeypatch.setattr(Q, 'CGEventGetIntegerValueField', lambda event, field: event.get(field, 0))
+    monkeypatch.setattr(Q, 'CGEventGetDoubleValueField', lambda event, field: event.get(field, 0))
+    for phase, state in [(Q.kCGMomentumScrollPhaseBegin, 'receiving'), (0, 'local')]:
+        event = {Q.kCGScrollWheelEventMomentumPhase: phase, Q.kCGScrollWheelEventDeltaAxis1: 2}
+        assert backend.callback(None, Q.kCGEventScrollWheel, event, None) is event
+        while engine.events:
+            engine.handle(engine.events.popleft())
+        assert engine.state == state
+
+
 @pytest.mark.skipif(sys.platform != "darwin", reason="Quartz cursor ownership")
 @pytest.mark.parametrize("finish", ["return", "panic", "game", "pause", "disconnected", "timeout", "stop"])
 def test_mac_cursor_association_restored_on_all_ownership_exits(tmp_path, monkeypatch, finish):

@@ -73,7 +73,8 @@ OS_NAMES = {'Darwin': 'macOS', 'Windows': 'Windows', 'Linux': 'Linux'}
 def shortcut(action):
     if sys.platform.startswith('linux'):
         return 'Ctrl+Alt+Shift+' + ('Esc' if action == 'panic' else 'G')
-    return 'Ctrl+Alt+' + ('Esc' if action == 'panic' else 'F12')
+    modifiers = 'Control+Option+' if sys.platform == 'darwin' else 'Ctrl+Alt+'
+    return modifiers + ('Esc' if action == 'panic' else 'F12')
 
 
 class Bridge(QObject):
@@ -630,7 +631,7 @@ class MainWindow(QMainWindow):
         elif state.get("state") == "sending":
             hint = tr('从对方屏幕原路返回即可收回')
         elif state.get("state") == "receiving":
-            hint = tr('操作本机实体键鼠可立即收回')
+            hint = tr('按 {p0} 收回控制', p0=shortcut('panic'))
         elif self.engine.layout():
             hint = tr('按屏幕布局，从相接的边缘跨屏；离线设备处会停止')
         else:
@@ -702,7 +703,8 @@ class MainWindow(QMainWindow):
         elif state["state"] == "sending":
             title, detail = tr('正在控制另一台电脑'), tr('键鼠输出到 {p0}。从对方屏幕原路返回即可收回。', p0=peer)
         elif state["state"] == "receiving":
-            title, detail = tr('正在接收远端键鼠'), tr('由 {p0} 控制。操作本机实体键鼠可立即收回。', p0=peer)
+            title = tr('正在接收远端键鼠')
+            detail = tr('由 {p0} 控制。移动本机鼠标或按 {p1} 收回。', p0=peer, p1=shortcut('panic'))
         elif state["state"] == "standby":
             title, detail = tr('控制已交接到下一台电脑'), tr('本机光标已隐藏。操作实体键鼠或按收回快捷键可恢复。')
         elif state["connected"]:

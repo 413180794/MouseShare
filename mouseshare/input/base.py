@@ -10,6 +10,7 @@ ALT = {226, 230}
 
 
 class BaseBackend:
+    local_keyboard_reclaims = True
     shortcuts = {41: "panic", 69: "game", 6: "share_copy", 25: "share_paste", 44: "switch_peer"}
     shortcut_modifiers = (CTRL, ALT)
     copy_modifier = CTRL

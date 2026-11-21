@@ -62,6 +62,36 @@ def test_two_engines_route_input_and_revoke_on_game_mode(tmp_path):
 
 
 
+def test_receiving_keyboard_and_remote_pointer_share_one_tls_flow(tmp_path):
+    source, a = make_node(tmp_path/'source', 'Windows', 'right')
+    target, b = make_node(tmp_path/'target', 'Mac', 'left')
+    target.backend.local_keyboard_reclaims = False
+    try:
+        a.connect('127.0.0.1', b.port, b.identity.id)
+        wait_for(lambda: source.peer_available and target.peer_available)
+        source.enqueue(dict(type='move', x=1919, y=500, dx=8, dy=0))
+        wait_for(lambda: source.state == 'sending' and target.state == 'receiving')
+        flow = source.flow
+        # Hold a local modifier while moving the remote pointer against the return edge.
+        assert not target.backend.physical(dict(type='key', key=225, down=True))
+        source.enqueue(dict(type='move', x=0, y=0, dx=-40, dy=0))
+        source.enqueue(dict(type='button', button=1, down=True))
+        wait_for(lambda: target.backend.injected_buttons == {1})
+        assert source.flow == target.flow == flow and target.remote_position[0] == 0
+        assert source.backend.captured and not source.backend.injected_keys
+        source.enqueue(dict(type='button', button=1, down=False))
+        wait_for(lambda: not target.backend.injected_buttons)
+        assert not target.backend.physical(dict(type='key', key=225, down=False))
+        source.enqueue(dict(type='move', x=0, y=0, dx=-1, dy=0))
+        wait_for(lambda: source.state == target.state == 'local')
+        assert not source.backend.captured and not target.backend.keys
+    finally:
+        source.stop()
+        target.stop()
+        a.stop()
+        b.stop()
+
+
 def test_fast_repeated_tls_handoffs_keep_correct_entry_and_release_every_cycle(tmp_path):
     source, a = make_node(tmp_path/'a', 'Source', 'right')
     target, b = make_node(tmp_path/'b', 'Target', 'left')

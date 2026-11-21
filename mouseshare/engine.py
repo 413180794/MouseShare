@@ -37,7 +37,7 @@ class Engine:
         self.local_id, self.auxiliary = local_id, auxiliary
         self.backend = self.session = None
         self.sessions, self.availability, self.paste_ready = {}, {}, {}
-        self.participants = set()
+        self.participants = {}
         self.flow = None
         self.controller = False
         self.state = 'local'
@@ -148,7 +148,7 @@ class Engine:
 
     def release(self, tell_peer=True, *, return_edge=None, return_ratio=None, return_point=None):
         prior, flow = self.state, self.flow
-        targets = [self.sessions[k] for k in self.participants if k in self.sessions] if self.controller else []
+        targets = list(self.participants.values()) if self.controller else []
         if self.session and self.session not in targets:
             targets.append(self.session)
         self.state = 'local'
@@ -214,7 +214,7 @@ class Engine:
         elif kind == 'disconnected':
             session = event['session']
             key = peer_id(session)
-            if self.session is session or key in self.participants:
+            if self.session is session or self.participants.get(key) is session:
                 self.release(True)
             if self.sessions.get(key) is session:
                 self.sessions.pop(key, None)
@@ -317,9 +317,18 @@ class Engine:
         self.activity(event)
         kind = event['type']
         if self.state in {'receiving', 'standby'}:
-            self.release(True)
-            if kind != 'move':
+            if kind == 'key' and self.state == 'receiving' and not self.backend.local_keyboard_reclaims:
                 return
+            if kind in {'key', 'button'}:
+                reclaim = event['down']
+            else:
+                reclaim = not event.get('_momentum') and (
+                    event['dx'] or event['dy'] or event.get('_last_dx') or event.get('_last_dy'))
+            if reclaim:
+                self.release(True)
+            # A move that reclaimed the pointer belongs to the previous flow.
+            # A fresh local move can cross immediately, even at the same edge.
+            return
         if self.state in {'sending', 'pending'}:
             message = {k: v for k, v in event.items() if k not in {'x', 'y'} and not k.startswith('_')}
             if kind in {'move', 'scroll'}:
@@ -376,7 +385,7 @@ class Engine:
             self.input_epoch += 1
             self.flow = uuid.uuid4().hex if supports(session, 'multi-v1') else None
             self.controller = True
-            self.participants = {peer_id(session)}
+            self.participants = {peer_id(session): session}
             self.backend.capture(True)
         self.session = session
         self.peer_available = self.availability.get(peer_id(session), self.peer_available)
@@ -470,7 +479,7 @@ class Engine:
             self.availability[key] = kind == 'available'
             if session is self.session:
                 self.peer_available = kind == 'available'
-            if kind == 'blocked' and (session is self.session or key in self.participants):
+            if kind == 'blocked' and (session is self.session or self.participants.get(key) is session):
                 self.release(True)
             return
         if kind == 'paste_ready':
@@ -509,7 +518,7 @@ class Engine:
             self.state, self.route_edge = 'receiving', None
             self.send({'type': 'entered'})
             return
-        active = session is self.session or self.controller and key in self.participants
+        active = session is self.session or self.controller and self.participants.get(key) is session
         if not active or not self.flow_matches(message, session):
             return
         if kind in {'release', 'return'}:
@@ -570,7 +579,7 @@ class Engine:
         if not destination or not supports(destination, 'multi-v1') or not self.availability.get(key):
             return
         self.send({'type': 'standby'})
-        self.participants.add(key)
+        self.participants[key] = destination
         self.begin(destination, message['edge'], ratio, keep_capture=True, point=mapped[2] if mapped else None)
 
     def remote_move(self, dx, dy):
@@ -592,7 +601,8 @@ class Engine:
             target = mapped[:2] if mapped else None
             if outward and (target if layout else side == self.incoming_edge):
                 candidates.append((side, ratio, target))
-        if len(candidates) == 1 and not self.backend.injected_keys and not self.backend.injected_buttons:
+        if len(candidates) == 1 and not (self.backend.keys or self.backend.buttons
+                                        or self.backend.injected_keys or self.backend.injected_buttons):
             side, ratio, target = candidates[0]
             contact = (side, target[0] if target else '')
             if self.route_edge != contact:

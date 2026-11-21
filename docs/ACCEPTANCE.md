@@ -32,7 +32,7 @@
 - [ ] Mac 正在控制 Windows 时，分别验证原路返回、Ctrl+Alt+Esc、游戏模式、暂停、断线、握手超时、监听被禁用及退出，Mac 实体鼠标立即恢复。冻结调用失败应中止切换，禁止带着源端仍可移动的状态继续共享。
 - [ ] 四个方向在目标不同高度／横向位置返回，源端恢复至对应边缘和比例位置；断线、紧急收回和切换超时时回到原交接位置。
 - [ ] 源端本地应用不会同时收到转发中的点击或按键。
-- [ ] 从目标原路返回，源端键鼠恢复；目标本机实体输入会收回控制。
+- [ ] 从目标原路返回，源端键鼠恢复；目标本机移动鼠标可收回控制。Mac 接收端使用本机键盘时可继续使用远端鼠标。
 
 ## 游戏和故障
 
@@ -335,3 +335,42 @@ Mac／Windows 均已从上述同一提交的 CI 产物原位更新至 v0.7.5。M
 同一源码的[重新构建](https://github.com/413180794/MouseShare/actions/runs/39281086576) 也已生成全部五平台产物，但状态仍显示 queued。[发布工作流](https://github.com/413180794/MouseShare/actions/runs/39281495512) 在校验原始构建的 status/conclusion 时退出（AssertionError），尚未执行公开发布。已保留原有门控，候选资产仅存放在草稿；README 中英文均明确区分公开 v0.7.4 与开发／已安装的候选 v0.7.5。后续发布须重新通过成功 CI 状态、精确源码和逐项摘要核对，实体碰边结果另外记录。
 
 原始构建的 8 个安装包与 SHA256SUMS.txt 共 9 项已上传至 v0.7.5 草稿，并逐项与本地 CI 原文件及服务端 SHA-256 比对一致；目标提交仍为上述二进制源码，draft=True。草稿保持未公开，未修改既有公开 v0.7.4 资产。已安装 Windows Setup 的摘要与草稿对应文件一致，Mac 安装来源为同一原 CI DMG。
+
+<a id="mac-receiver-keyboard"></a>
+
+## v0.7.6 本地候选 · 苹果键盘打字时保持 Windows 鼠标控制
+
+用户复现为 Windows 鼠标进入 Mac 后，按苹果键盘，指针立刻回到 Windows。原版 Quartz 回调会把普通键、重复按下及修饰键变化交给 BaseBackend.physical，再交给 Engine.physical。接收状态对每个本地事件调用 release(True)，Windows 收到 release 后解除捕获并把指针移回交接边。旧测试 test_receiver_return_edge_and_local_takeover 还要求接收端按字母立即回切。该策略在[初始实现](https://github.com/413180794/MouseShare/commit/fb1c9ad081dadff3399b18b1cc1c6d2e438959ad)中已经存在。
+
+- Mac 接收时，普通键和修饰键继续在本机生效。显式收回、切换控制及游戏快捷键仍由原生后端处理。Windows 和 Linux 接收端仍可按本地键接管，多机链路中的待命设备仍可主动接管。
+- 零位移、零滚动、单独的松开事件和 Mac 的惯性滚动尾段曾触发同一条释放路径。实际移动本地指针、按下鼠标按钮或主动滚动仍可接管。一次接管移动只结束当前控制，下一次向外移动即可从相接边缘发起新交接。
+- [10 月 19 日即时跨屏改动](https://github.com/413180794/MouseShare/commit/8eed3ac397d1d9fa17d3037288e30d2d6754ed25)让旧接管移动能继续落入本地边缘判定。[返回坐标基线修复](https://github.com/413180794/MouseShare/commit/3496580d2745615122b3debff076431df1dc9ba2)处理的是 Windows 碰边漏触发。候选保留向外方向、世代过滤和即时返回，并在远端鼠标碰边时检查接收端本地按住的键。
+- 普通应用焦点变化没有直接释放控制的入口。Mac 的 focus_token 用于粘贴目标核对。Windows 前台进程命中游戏名单或已启用的全屏检测时，仍会按设计收回。锁屏、监视器布局变化、活动连接断开及 Quartz 监听中断也有主动释放路径。
+- 另一个独立原因出现在同一设备有多条连接时。旧 Engine.handle 按设备 ID 处理断开通知，未参与共享的连接关闭也能结束活动控制。候选按具体连接对象核对参与者，真正参与本次共享的连接断开时继续清理输入。
+
+回归入口为 tests/test_native.py（Quartz 回调与惯性滚动）、tests/test_engine.py（接收、待命、接管边缘、焦点和连接身份）及 tests/test_end_to_end.py（同一真实回环 TLS 控制流中的本地修饰键、远端鼠标及主动返回）。TLS 测试的输入设备由测试后端提供。
+
+### Windows 与 Mac 复测
+
+1. Apple Silicon Mac 从菜单栏完全退出旧版。打开候选 DMG，将 MouseShare.app 拖入「应用程序」并替换，启动后核对版本 0.7.6。在「系统权限」检查辅助功能和输入监控，按系统提示重新打开。保留设置和配对目录。
+2. 只复测苹果键盘时，Windows 源端可继续运行已配对的 0.7.5。要复测 Windows 端的连接修复，在 Windows 10/11 x64 上完全退出旧版，解压同一提交的源码 ZIP，在含 pyproject.toml 的目录打开 PowerShell。安装 Python 3.13 x64 后运行以下命令，即可用候选源码启动。普通用户运行应用。
+
+   ```powershell
+   py -3.13 -m venv .venv
+   .\.venv\Scripts\python.exe -m pip install .
+   .\.venv\Scripts\python.exe -m mouseshare --diagnostics
+   ```
+
+   要做成 Windows 安装包，先安装 Inno Setup 6，再在同一目录运行以下命令。退出源码实例后运行生成的 dist\MouseShare-0.7.6-Windows-x64-Setup.exe，保留专用网络规则。
+
+   ```powershell
+   .\.venv\Scripts\python.exe -m pip install ".[dev]"
+   .\.venv\Scripts\python.exe scripts\build.py
+   ```
+
+3. 两端用同一局域网，关闭游戏模式和暂停，检查屏幕布局中两台电脑边缘相接。已有配对可直接使用。首次连接时在两端核对六位码。Mac 打开「文本编辑」，用 Windows 鼠标越过相接边缘，点击文档中央。
+4. 用苹果键盘输入一行文字，长按一个字母，然后按 Shift 和 Command+Tab。每一步都用 Windows 鼠标移动并点击。应看到文字进入 Mac 应用，普通应用能切换，指针继续响应 Windows 鼠标，Mac 仍显示「正在接收远端键鼠」。
+5. 按住苹果键盘 Shift，用 Windows 鼠标推回入口边缘，应停在 Mac。松开 Shift 后再向 Windows 推动一次，应立即返回。连续往返 10 次，再在两端逐个测试接管。主动移动 Mac 本地鼠标、点击或实际滚动应结束共享；Control+Option+Esc（Mac）及 Ctrl+Alt+Esc（Windows）均应能收回。
+6. 检查触控板惯性时，在 Mac 上快速滚动并抬手，趁页面仍在滑动用 Windows 鼠标跨入。余下惯性应保持接收。在 Windows 普通窗口和开启了全屏保护的全屏应用之间分别验证：普通焦点切换保持共享，命中游戏保护则收回。最后退出活动对端，确认源端光标恢复、按键无残留。
+
+需要现场证据时，先退出常驻实例，再用 --diagnostics 启动两端。Mac 的可执行文件为 /Applications/MouseShare.app/Contents/MacOS/MouseShare。两端分别在 ~/Library/Application Support/MouseShare/input-health.json 和 %LOCALAPPDATA%\MouseShare\input-health.json 查看状态与计数。记录触发时间、手上操作和两端状态；该快照不保存键值或鼠标轨迹。

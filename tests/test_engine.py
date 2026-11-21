@@ -191,6 +191,71 @@ def test_receiver_return_edge_and_local_takeover(tmp_path):
     assert engine.state == "local"
 
 
+@pytest.mark.parametrize('state', ['receiving', 'standby'])
+@pytest.mark.parametrize('event', [
+    dict(type='move', x=1919, y=500, dx=0, dy=0),
+    dict(type='scroll', dx=0, dy=0),
+    dict(type='button', button=1, down=False),
+    dict(type='key', key=4, down=False),
+])
+def test_idle_samples_and_trailing_releases_keep_flow(tmp_path, state, event):
+    engine, _ = setup(tmp_path)
+    engine.receive(dict(type='enter', edge='left', position=.5))
+    if state == 'standby':
+        engine.receive(dict(type='standby'))
+    engine.physical(event)
+    assert engine.state == state
+    assert engine.session.messages == [dict(type='entered')]
+
+
+@pytest.mark.parametrize('event', [
+    dict(type='move', x=1919, y=500, dx=5, dy=0),
+    dict(type='button', button=1, down=True),
+    dict(type='scroll', dx=0, dy=-1),
+])
+def test_pointer_takeover_requires_new_event_for_reverse_handoff(tmp_path, event):
+    engine, _ = setup(tmp_path)
+    engine.receive(dict(type='enter', edge='left', position=.5))
+    engine.peer_available = True
+    engine.physical(event)
+    assert engine.state == 'local'
+    assert engine.session.messages == [dict(type='entered'), dict(type='release')]
+    engine.physical(dict(type='move', x=1919, y=500, dx=3, dy=0))
+    assert engine.state == 'pending'
+
+
+def test_ordinary_foreground_change_keeps_control_until_game_protection(tmp_path):
+    engine, now = setup(tmp_path)
+    hit_edge(engine, now)
+    engine.receive(dict(type='entered'))
+    for process in ('notepad.exe', 'explorer.exe'):
+        engine.backend.process = process
+        now[0] += 1
+        engine.tick()
+        assert engine.state == 'sending' and engine.backend.captured
+    engine.backend.fullscreen = True
+    now[0] += 1
+    engine.tick()
+    assert engine.game and engine.state == 'local' and not engine.backend.captured
+
+
+def test_unused_connection_closing_for_same_peer_preserves_active_session(tmp_path):
+    engine, now = setup(tmp_path)
+    active = engine.session
+    active.peer_id = 'b' * 64
+    active.peer_features = ['multi-v1']
+    engine.sessions[active.peer_id] = active
+    hit_edge(engine, now)
+    engine.receive(dict(type='entered', flow=engine.flow))
+    other = FakeSession()
+    other.peer_id = active.peer_id
+    engine.handle(dict(type='disconnected', session=other))
+    assert engine.state == 'sending' and engine.backend.captured
+    assert engine.session is active and engine.sessions[active.peer_id] is active
+    engine.handle(dict(type='disconnected', session=active))
+    assert engine.state == 'local' and not engine.backend.captured
+
+
 def test_simultaneous_enter_returns_to_local(tmp_path):
     engine, now = setup(tmp_path)
     hit_edge(engine, now)

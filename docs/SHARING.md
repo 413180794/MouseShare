@@ -44,4 +44,4 @@
 
 右键扩展也是可选项：Windows 11 在「显示更多选项」里选择「接收文件到此处（MouseShare）」；Ubuntu GNOME 安装 `sudo apt install python3-nautilus`，关闭文件窗口后运行 `nautilus -q` 退出 Files，再重新打开后使用。扩展只接受本机现有目录，文件收到该目录的独立批次文件夹，原有文件保持。关闭选项会移除扩展；Linux 卸载前请先关闭。其他文件管理器和 Finder 暂无此菜单入口，可使用三键或系统粘贴。
 
-键盘主动切换为 Ctrl+Alt+Space（Mac Control+Option+Space），再次按下收回。接收端的物理输入仍会收回本机控制。
+键盘主动切换为 Ctrl+Alt+Space（Mac Control+Option+Space），再次按下收回。接收端可移动本地鼠标收回控制。Mac 接收端可使用自己的键盘打字和切换应用。

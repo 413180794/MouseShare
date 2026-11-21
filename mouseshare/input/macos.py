@@ -19,6 +19,7 @@ from .mac_cursor import CursorShield
 
 
 class MacBackend(BaseBackend):
+    local_keyboard_reclaims = False
     copy_modifier = {227, 231}
     def __init__(self, emit):
         super().__init__(emit)
@@ -228,7 +229,10 @@ class MacBackend(BaseBackend):
                     down = kind == Q.kCGEventKeyDown
                 message = {"type": "key", "key": key, "down": down}
             elif kind == Q.kCGEventScrollWheel:
+                # Momentum may outlive the gesture that preceded a handoff.
+                # Still forward it normally when this Mac is the source.
                 message = {"type": "scroll",
+                           "_momentum": bool(Q.CGEventGetIntegerValueField(event, Q.kCGScrollWheelEventMomentumPhase)),
                            "dx": Q.CGEventGetDoubleValueField(event, Q.kCGScrollWheelEventDeltaAxis2),
                            "dy": Q.CGEventGetDoubleValueField(event, Q.kCGScrollWheelEventDeltaAxis1)}
             elif kind in (Q.kCGEventMouseMoved, Q.kCGEventLeftMouseDragged,

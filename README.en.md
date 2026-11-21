@@ -8,6 +8,8 @@ Share a keyboard, mouse, clipboard and files between **Windows, macOS and Linux 
 
 **The current public preview is v0.7.4.** The v0.7.5 source fixes missed Windows edge crossings on the first sample or while pushing against a clamped edge. Its candidate packages remain in a release draft while GitHub's aggregate build status is being reconciled. See the [acceptance record](docs/ACCEPTANCE.md#v075-windows-碰边漏触发离开后重试才生效).
 
+The local v0.7.6 candidate keeps the Windows mouse on a receiving Mac while you type on its keyboard. [Investigation and two-computer verification](docs/ACCEPTANCE.md#mac-receiver-keyboard).
+
 Automated tests cover authenticated two/three-node TLS peers and ownership recovery. Real desktop interaction, OS permissions and individual games require acceptance on your devices. Linux is tested with isolated Xvfb displays; no physical Linux computer was available.
 
 ![English connection UI with isolated sample devices](docs/screenshot.en.png)
@@ -83,7 +85,7 @@ The original three-entry stock list upgrades automatically. Custom lists are pre
 
 Fullscreen videos also trigger fullscreen protection. You can disable that option while retaining game-process detection. macOS and Linux currently offer manual game mode. If an automatic condition remains active, turning off manual mode keeps protection enabled and shows the reason. Individual anticheat systems and games still require device testing.
 
-Physical input on a receiving computer reclaims control. Holding a key or mouse button prevents accidental edge switching. Disconnect or heartbeat timeout releases remote held inputs after about 3.5 seconds.
+On a receiving Mac, you can type on the Apple keyboard or use Command+Tab while continuing to use the Windows mouse. Move the local pointer, press a mouse button, or scroll to reclaim control. On Windows and Linux receivers, a local key press also reclaims control. Holding a key or mouse button prevents accidental edge switching. Disconnect or heartbeat timeout releases remote held inputs after about 3.5 seconds.
 
 ## Clipboard and files
 
@@ -107,7 +109,7 @@ Enable optional file prefetch to populate the real system file clipboard after r
 
 The optional file-manager extension adds **Receive files here (MouseShare)**: on Windows 11 use **Show more options**. Ubuntu GNOME requires `python3-nautilus` and reopening Files. Files are received in a separate batch folder inside the selected directory, preserving existing files. Disable the extension to remove it; disable it before uninstalling on Linux.
 
-A laptop can use its built-in keyboard and trackpad. Cross with the trackpad, use **Control this computer**, or press **Ctrl+Alt+Space** (Control+Option+Space on Mac) to switch to the selected peer. Press again to reclaim. Input ownership still has one physical source; input on the receiving computer reclaims local control.
+A laptop can use its built-in keyboard and trackpad. Cross with the trackpad, use **Control this computer**, or press **Ctrl+Alt+Space** (Control+Option+Space on Mac) to switch to the selected peer. Press again to reclaim.
 
 ![Ubuntu dual-monitor and Windows laptop layout](docs/layout-multimonitor.en.png)
 
