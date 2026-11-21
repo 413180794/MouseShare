@@ -21,6 +21,7 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
 )
 
+from .pointer_trace import trace
 from . import __version__
 from .branding import app_icon, line_icon, tray_icon
 from .clipboard import ClipboardSync
@@ -812,6 +813,7 @@ class MainWindow(QMainWindow):
                      if button.isChecked()), None)
 
     def save_diagnostics(self):
+        trace.flush()
         # Opt-in local health snapshot, without keys, pointer paths or peer IDs.
         if self.demo or not (getattr(self, 'diagnostics_requested', False) or self.settings.get("diagnostics", False)):
             return
@@ -996,6 +998,7 @@ class MainWindow(QMainWindow):
             self.engine.stop()
             self.discovery.stop()
             self.network.stop()
+        trace.flush()
         self.tray.hide()
 
 
@@ -1008,6 +1011,8 @@ def main():
     parser.add_argument('--drop-smoke-test', action='store_true', help='Validate native blur and clean up without hooks or network')
     parser.add_argument('--paste-to', help='Receive offered files into this existing local folder')
     parser.add_argument('--diagnostics', action='store_true', help='Write local input health counts without key values')
+    parser.add_argument('--pointer-trace', action='store_true',
+                        help='Log bounded local cursor coordinates, ownership and key timing during diagnosis')
     args = parser.parse_args()
     set_language('system')
     if sys.platform == "win32":
@@ -1048,7 +1053,8 @@ def main():
     existing.connectToServer(name)
     if existing.waitForConnected(400):
         from .context_menu import request, diagnostics_request
-        existing.write(diagnostics_request(True) if args.diagnostics else request(args.paste_to))
+        existing.write(diagnostics_request(True, pointer=True) if args.pointer_trace else
+                       diagnostics_request(True) if args.diagnostics else request(args.paste_to))
         existing.waitForBytesWritten(300)
         return 0
     QLocalServer.removeServer(name)
@@ -1059,8 +1065,10 @@ def main():
         return 1
     try:
         settings = Settings()
+        if args.pointer_trace and not args.demo:
+            trace.enable(settings.directory)
         window = MainWindow(settings, Identity(settings.directory), args.demo)
-        window.diagnostics_requested = args.diagnostics
+        window.diagnostics_requested = args.diagnostics or args.pointer_trace
     except Exception as exc:
         QMessageBox.critical(None, "MouseShare", tr('启动失败：{p0}。请检查本机配置文件。', p0=type(exc).__name__))
         return 1
@@ -1081,6 +1089,8 @@ def main():
                 from .context_menu import parse_request
                 destination = parse_request(bytes(data))
                 if isinstance(destination, dict):
+                    if destination.get('pointer') and not window.demo and trace.path is None:
+                        trace.enable(window.settings.directory)
                     window.diagnostics_requested = destination['diagnostics']
                     window.save_diagnostics()
                 elif destination and window.file_clipboard:

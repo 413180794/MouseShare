@@ -12,6 +12,7 @@ from CoreFoundation import (
     kCFRunLoopDefaultMode,
 )
 
+from ..pointer_trace import trace
 from ..i18n import exception_text, tr
 from .base import MARKER, BaseBackend
 from .keymap import HID_TO_MAC, MAC_CODES
@@ -59,6 +60,7 @@ class MacBackend(BaseBackend):
                     self.physical(dict(type='button', button=button, down=False))
 
     def cursor_hidden(self, hidden):
+        trace.record('shield_request', hidden=hidden)
         self._cursor_shield.set_enabled(hidden)
         self.cursor_is_hidden = bool(hidden)
 
@@ -74,6 +76,7 @@ class MacBackend(BaseBackend):
         return (pid, window) if window is not None else None
 
     def capture(self, enabled):
+        trace.record('capture_request', enabled=enabled, previous=self.captured)
         # Consuming session events alone does not stop the hardware cursor.
         # Detach it while forwarding HID deltas, keeping the handoff position.
         with self._capture_lock:
@@ -87,6 +90,7 @@ class MacBackend(BaseBackend):
                     self._anchor = (point.x, point.y)
                     self._cursor_shield.set_enabled(True)
                     result = Q.CGAssociateMouseAndMouseCursorPosition(False)
+                    trace.record('associate', enabled=False, result=result)
                     if result != Q.kCGErrorSuccess:
                         raise OSError(tr('无法冻结 Mac 本机光标（{p0}）', p0=result))
                 except Exception:
@@ -100,6 +104,7 @@ class MacBackend(BaseBackend):
                 if self._mouse_detached:
                     try:
                         result = Q.CGAssociateMouseAndMouseCursorPosition(True)
+                        trace.record('associate', enabled=True, result=result)
                     except Exception:
                         self.error = tr('恢复 Mac 本机光标失败，请重新检查权限或重启 MouseShare')
                         return
@@ -120,6 +125,7 @@ class MacBackend(BaseBackend):
             if not self.captured or self._anchor is None:
                 return event
             result = Q.CGWarpMouseCursorPosition(self._anchor)
+            trace.record('warp', x=self._anchor[0], y=self._anchor[1], result=result)
             if result != Q.kCGErrorSuccess:
                 raise OSError(tr('无法保持 Mac 光标位置（{p0}）', p0=result))
             Q.CGEventSetLocation(event, self._anchor)
@@ -284,6 +290,7 @@ class MacBackend(BaseBackend):
         else:
             kind, native = Q.kCGEventMouseMoved, 0
         self.post(Q.CGEventCreateMouseEvent(None, kind, (x, y), native))
+        trace.record('post_mouse', x=x, y=y, drag=bool(self.injected_buttons))
 
     def key(self, key, down):
         code = HID_TO_MAC.get(key)
@@ -320,6 +327,7 @@ class MacBackend(BaseBackend):
             count = getattr(self, "_click", (0, 0, (0, 0), 1))[3]
             Q.CGEventSetIntegerValueField(event, Q.kCGMouseEventClickState, count)
             self.post(event)
+            trace.record('post_button', x=point.x, y=point.y, down=down)
             self.injected_buttons.add(button) if down else self.injected_buttons.discard(button)
 
     def scroll(self, dx, dy):

@@ -12,6 +12,7 @@ import time
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.asymmetric import ec
 
+from .pointer_trace import trace
 from .i18n import tr
 from .protocol import (
     DISCOVERY_PORT,
@@ -300,6 +301,8 @@ class Session:
                     if not valid_input(message):
                         raise ProtocolError("Invalid input message")
                     last_rx = time.monotonic()
+                    if message["type"] in {"ping", "pong"}:
+                        trace.record("heartbeat_rx", kind=message["type"])
                     if message["type"] == "ping":
                         self.sock.sendall(frame({"type": "pong"}))
                     elif message["type"] != "pong":

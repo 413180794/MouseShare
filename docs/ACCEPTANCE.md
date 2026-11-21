@@ -415,3 +415,17 @@ Mac／Windows 均已从上述同一提交的 CI 产物原位更新至 v0.7.5。M
 [闪烁反馈](persona://task/todo_a163991db9c6e77b)。用 Windows 鼠标进入 Mac，在原应用的文本区输入，分开观察原生箭头或 I 形指针、MouseShare 彩色光圈。只操作 Mac 物理键盘时，两端应持续处在 sending／receiving，光圈应留在同一位置。文本应用可以按键隐藏原生指针，实际移动 Windows 鼠标应能正常恢复。[Apple 光标行为](https://developer.apple.com/documentation/appkit/nscursor/sethiddenuntilmousemoves(_:))
 
 两端的运行实例支持用 `--minimized --diagnostics` 开启本地计数。在指针静止且窗口未被遮挡或重新显示的一个打字区间，比较 Mac 的 `receiving_local_keydowns`、`pointer_ring_paints`、`stationary_moves_skipped` 及两端的 `recent_states`、`attempts`、`tap_interruptions`。按下计数应增加，定时轮询不应导致重绘。窗口暴露、初次显示和改色可正常重绘。采样不含键值。边界处按住 Mac 修饰键持续向外推，松开并再推一次仍可正常返回。关闭光圈设置后再测一次，以辨认原生指针的表现。
+
+## v0.7.9 本地诊断版 · Persona 输入时的闪烁
+
+[本轮议题](persona://task/todo_60c86601a95f88b9)。判定闪烁修复需要在真实桌面的视频中分别看清原生指针与彩色光圈，并将变化帧的时间对到同一台 Mac 的接收、注入、光圈和本地按键记录。同窗口、相同输入方式的修复前后复测均须注明控制状态。缺少前后视频时，验收记录填写「未验证」，单测、隐藏 API 调用和静止重绘计数可作旁证。
+
+以 `--minimized --pointer-trace` 运行两端，已运行的实例也能接收这个选项。事件日志按容量轮换，普通 `--diagnostics` 仅开启健康计数。退出并正常启动可结束详细记录。Mac 本机的采集助手可用以下命令构建，依赖系统 Swift 编译器和本机构建签名配置。
+
+```sh
+scripts/build-pointer-capture.sh "$HOME/Applications/MouseShare 指针采集.app"
+```
+
+打开采集器，首次按系统提示授予该采集器屏幕录制权限并重新打开。用 Windows 鼠标进入 Mac，点击 Persona 的空白输入框，把指针留在输入框的空白处。检测到 Persona 在前台、Mac 正在接收且指针停稳后，听到提示音，用 Mac 自带键盘输入测试文字 20 秒。采集器最多等 3 分钟。完成后 Finder 定位到本次样本。辅助功能和输入监控须在 MouseShare 中就绪，Windows 共享须可用。
+
+样本保存在 `~/Library/Application Support/MouseShare/PointerSamples/`。画面仅包括开始时指针周围 128×128 个逻辑点，无音频；ScreenCaptureKit 请求最高 60 Hz，并保留实际提交的视频帧时间。用 `frames.csv` 的 unix_ms 对齐 `mac.jsonl` 的 wall_ms，在图像中心和光圈边缘分别查看像素。按 `interval.json` 的 windows_minus_mac_ms 从 Windows 时间减去偏移，同时报告误差。使用本机现有的 `ssh win` 归档 Windows 片段；访问失败时保留本机录像并注明缺少远端片段。静止画面可能少于 60 帧/秒，报告实际帧距和丢帧数。把原始视频保存在本机，任何可外发片段需先检查取景区域中的文字。

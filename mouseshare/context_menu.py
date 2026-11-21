@@ -20,8 +20,11 @@ def request(destination=None):
                       ensure_ascii=False).encode('utf-8')+b'\n'
 
 
-def diagnostics_request(enabled):
-    return json.dumps(dict(action='diagnostics', diagnostics=enabled)).encode()+b'\n'
+def diagnostics_request(enabled, *, pointer=False):
+    payload = dict(action='diagnostics', diagnostics=enabled)
+    if pointer:
+        payload['pointer'] = True
+    return json.dumps(payload).encode()+b'\n'
 
 
 def parse_request(data):
@@ -35,6 +38,10 @@ def parse_request(data):
     if value['action'] == 'diagnostics':
         if type(value.get('diagnostics')) is not bool:
             raise ValueError('Invalid diagnostics preference')
+        if 'pointer' in value:
+            if value['pointer'] is not True or not value['diagnostics']:
+                raise ValueError('Invalid pointer trace preference')
+            return dict(diagnostics=True, pointer=True)
         return dict(diagnostics=value['diagnostics'])
     if value['action'] == 'show':
         return None

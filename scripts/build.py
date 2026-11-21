@@ -72,6 +72,19 @@ def licenses(destination):
     shutil.copytree(ROOT / "licenses", destination / "upstream", dirs_exist_ok=True)
 
 
+def mac_sign_identity():
+    override = os.environ.get("MOUSESHARE_SIGN_IDENTITY")
+    if override:
+        return override
+    preference = Path.home() / "Library/Application Support/MouseShare-build/signing-identity"
+    if preference.exists():
+        identity = preference.read_text().strip()
+        if not identity or identity == "-":
+            raise ValueError(f"Missing signing identity in {preference}")
+        return identity
+    return None
+
+
 def main():
     os.chdir(ROOT)
     make_icons()
@@ -81,6 +94,9 @@ def main():
                    "MouseShare.icns" if sys.platform == "darwin" else "MouseShare.ico")),
                "--collect-submodules", "mouseshare", "--collect-data", "mouseshare"]
     if sys.platform == "darwin":
+        identity = mac_sign_identity()
+        if identity:
+            command += ["--codesign-identity", identity]
         command += ["--osx-bundle-identifier", "io.github.makesail.mouseshare",
                     "--hidden-import", "ApplicationServices", "--hidden-import", "CoreFoundation"]
     command += [str(ROOT / "launcher.py")]
@@ -90,7 +106,7 @@ def main():
         import plistlib
         info = bundle / "Contents/Info.plist"
         content = plistlib.loads(info.read_bytes())
-        content.update({"CFBundleShortVersionString": "0.7.8", "CFBundleVersion": "26",
+        content.update({"CFBundleShortVersionString": "0.7.9", "CFBundleVersion": "27",
                         "LSMinimumSystemVersion": "13.0",
                         "CFBundleDevelopmentRegion": "en",
                         "CFBundleLocalizations": ["en", "zh-Hans"],
@@ -110,7 +126,7 @@ def main():
             strings = '\n'.join(f'{json.dumps(k)} = {json.dumps(v, ensure_ascii=False)};' for k, v in values.items())
             (localized / 'InfoPlist.strings').write_text(strings+'\n', encoding='utf-16')
         licenses(bundle / "Contents/Resources/licenses")
-        run("codesign", "--force", "--deep", "--sign", "-", bundle)
+        run("codesign", "--force", "--sign", identity or "-", bundle)
         run("codesign", "--verify", "--deep", "--strict", bundle)
         run(bundle / "Contents/MacOS/MouseShare", "--smoke-test")
         run(bundle / "Contents/MacOS/MouseShare", "--drop-smoke-test")
@@ -120,7 +136,7 @@ def main():
         shutil.copytree(bundle, stage / bundle.name, symlinks=True)
         (stage / "Applications").symlink_to("/Applications")
         shutil.copyfile(ROOT / "docs/INSTALL-macOS.txt", stage / "INSTALL.txt")
-        target = DIST / f"MouseShare-0.7.8-macOS-{platform.machine()}.dmg"
+        target = DIST / f"MouseShare-0.7.9-macOS-{platform.machine()}.dmg"
         target.unlink(missing_ok=True)
         run("hdiutil", "create", "-volname", "MouseShare", "-srcfolder", stage,
             "-ov", "-format", "UDZO", target)
@@ -131,7 +147,7 @@ def main():
         compiler = Path(r"C:\Program Files (x86)\Inno Setup 6\ISCC.exe")
         run(compiler, ROOT / "packaging/windows.iss")
         shutil.copyfile(ROOT / "docs/INSTALL-Windows.txt", DIST / "MouseShare/INSTALL.txt")
-        shutil.make_archive(str(DIST / "MouseShare-0.7.8-Windows-x64-portable"), "zip",
+        shutil.make_archive(str(DIST / "MouseShare-0.7.9-Windows-x64-portable"), "zip",
                             DIST, "MouseShare")
     elif sys.platform.startswith("linux"):
         licenses(DIST / "MouseShare/licenses")
@@ -139,7 +155,7 @@ def main():
         run(DIST / "MouseShare/MouseShare", "--drop-smoke-test")
         sys.path.insert(0, str(ROOT / "packaging"))
         from linux import build_linux
-        build_linux(ROOT, DIST, "0.7.8")
+        build_linux(ROOT, DIST, "0.7.9")
     else:
         raise RuntimeError("Unsupported build platform")
 

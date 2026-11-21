@@ -1,4 +1,5 @@
 """An optional click-through colored ring identifies remotely controlled input."""
+from .pointer_trace import trace
 from PySide6.QtCore import QPoint, Qt, QTimer
 from PySide6.QtGui import QColor, QCursor, QPainter, QPen
 from PySide6.QtWidgets import QWidget
@@ -31,6 +32,7 @@ class RemotePointer(QWidget):
             origin = QCursor.pos() - QPoint(self.width()//2, self.height()//2)
             if self.pos() != origin:
                 self.move(origin)
+                trace.record('ring_move', left=origin.x(), top=origin.y())
             color = QColor(self.window.settings.get('pointer_color', '#16a38c'))
             if not color.isValid():
                 color = QColor('#16a38c')
@@ -39,9 +41,11 @@ class RemotePointer(QWidget):
                 self.update()
         if self.isVisible() != visible:
             self.setVisible(visible)
+            trace.record('ring_visible', visible=visible)
 
     def paintEvent(self, event):
         self.paint_count += 1
+        trace.record('ring_paint', count=self.paint_count)
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
         painter.setPen(QPen(QColor('#ffffff'), 5))

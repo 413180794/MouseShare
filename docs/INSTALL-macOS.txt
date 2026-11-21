@@ -1,4 +1,4 @@
-MouseShare 0.7.8 — macOS 13+（Apple Silicon / Intel 请下载对应架构）
+MouseShare 0.7.9 — macOS 13+（Apple Silicon / Intel 请下载对应架构）
 
 1. 打开 DMG，把 MouseShare 拖到 Applications（应用程序）。
 2. 从应用程序启动 MouseShare。本预览版使用本机签名，尚无 Apple 开发者公证。
@@ -9,6 +9,9 @@ MouseShare 0.7.8 — macOS 13+（Apple Silicon / Intel 请下载对应架构）
    列表没有应用时点「＋」，选择「应用程序」中的 MouseShare.app；验证请使用 Mac 登录密码或 Touch ID。
    返回向导后自动检查，也可点击「重新检查」。若系统要求退出并重新打开，请按提示操作。
    系统询问本地网络访问时选择允许。
+   从按构建哈希签名的旧版切换到固定身份时，系统可能要求再授权一次。
+   本机打包会读取 ~/Library/Application Support/MouseShare-build/signing-identity 中的证书标识。
+   使用相同证书、应用标识和安装路径升级。检查新旧版本的 codesign -dr - 输出。
 4. 如果开启了 macOS 防火墙，请允许 MouseShare 接收入站连接。
 5. 与 Windows 连接同一局域网。在列表里选择对方，两端核对相同的六位配对码并确认。
 6. 在两端的「共享设置」中分别设置对方方向并保存。例如 Mac 位于 Windows 右侧：Windows 选右侧，Mac 选左侧。
@@ -30,7 +33,7 @@ MouseShare 0.7.8 — macOS 13+（Apple Silicon / Intel 请下载对应架构）
 界面支持中文与英文，可在「共享设置 → 本机偏好 → 界面语言」立即切换；首次跟随系统。
 
 English quick start
-1. Drag MouseShare into Applications and open it. This preview uses an ad hoc signature.
+1. Drag MouseShare into Applications and open it. Local builds can retain the configured signing identity across upgrades.
 2. Use System permissions to enable Accessibility and Input Monitoring. Each button opens
    the matching System Settings page; grant access and follow any Quit & Reopen prompt.
 3. Start MouseShare on both computers, compare the six-digit pairing codes, and approve both.

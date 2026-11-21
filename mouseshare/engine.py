@@ -4,6 +4,7 @@ import threading
 import time
 import uuid
 
+from .pointer_trace import trace
 from .i18n import tr
 from .displays import crossing, native, normalized, project
 from .protocol import OPPOSITE
@@ -130,6 +131,8 @@ class Engine:
                 self.status()
 
     def send(self, message):
+        if message['type'] == 'move':
+            trace.record('send_move', dx=message['dx'], dy=message['dy'], state=self.state)
         if self.flow and message['type'] not in {'available', 'blocked'}:
             message = {**message, 'flow': self.flow}
         if self.session and self.session.send(message):
@@ -154,6 +157,7 @@ class Engine:
         targets = list(self.participants.values()) if self.controller else []
         if self.session and self.session not in targets:
             targets.append(self.session)
+        trace.record('release', prior=prior, tell_peer=tell_peer)
         self.state = 'local'
         self.input_epoch += 1
         self.route_edge = None
@@ -319,6 +323,8 @@ class Engine:
             return
         self.activity(event)
         kind = event['type']
+        if kind == 'key' and self.state in {'receiving', 'standby'}:
+            trace.record('local_key', down=event['down'], state=self.state)
         if self.state in {'receiving', 'standby'}:
             if kind == 'key' and self.state == 'receiving' and not self.backend.local_keyboard_reclaims:
                 if event['down']:
@@ -479,6 +485,8 @@ class Engine:
     def receive(self, message, session=None):
         session = session or self.session
         kind, key = message['type'], peer_id(session)
+        if kind in {'enter', 'entered', 'release', 'return', 'route', 'standby', 'blocked', 'available'}:
+            trace.record('receive_control', kind=kind, state=self.state)
         if kind == 'screen' and supports(session, 'monitors-v1'):
             from .displays import validate_screen
             screen = validate_screen(message.get('screen'))
@@ -611,6 +619,8 @@ class Engine:
         x, y = self.remote_position
         screen = self.backend.screen_info()
         x, y = project((x+dx*speed, y+dy*speed), screen)
+        trace.record('receive_move', dx=dx, dy=dy, x=x, y=y, previous_x=self.remote_position[0],
+                     previous_y=self.remote_position[1])
         bounds = self.backend.monitor_at((x, y)) if self.layout() else self.backend.bounds()
         # Even a same-position Quartz mouseMoved can wake a cursor hidden by
         # typing. Edge pressure still needs routing, and drags need delivery.
@@ -664,6 +674,8 @@ class Engine:
                      error=self.error or (self.backend.error if self.backend else ''), active_peer=peer_id(self.session),
                      peers=len(self.sessions), native_paste_ready=self.paste_ready.get(peer_id(self.session), False))
         if state != self.last_status:
+            if self.last_status is None or state['state'] != self.last_status['state']:
+                trace.record('state', state=self.state, captured=self.backend.captured)
             self.last_status = state
             self.notify(state)
 
