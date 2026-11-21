@@ -99,7 +99,8 @@ class FileClipboard(QObject):
             if self.offers.get(key, {}).get('id') == message['offer']:
                 self.offers.pop(key, None)
         elif kind == 'file_offer' and self.allowed():
-            self.offers[key] = dict(id=message['offer'], names=message['names'], stamp=time.monotonic(),
+            self.offers.pop(key, None)  # Preserve arrival order when a peer replaces its offer.
+            self.offers[key] = dict(id=message['offer'], names=message['names'],
                                     eligible=True, sequence=self.sync.sequence(), session=session)
             self.sync.status(tr('{p0} 已复制 {p1} 项；在目标窗口按共享粘贴键', p0=session.peer_name, p1=message['count']))
             if self.window.settings.get('file_clipboard_prefetch', False):
@@ -124,10 +125,11 @@ class FileClipboard(QObject):
         self.tick()
 
     def choose_offer(self, native=False):
-        values = [offer for key, offer in self.offers.items()
-                  if self.window.network.peer_session(key) is offer['session']
-                  and (not native or offer['eligible'] and offer['sequence'] == self.sync.sequence())]
-        return max(values, key=lambda o: o['stamp'], default=None)
+        for key, offer in reversed(self.offers.items()):
+            if (self.window.network.peer_session(key) is offer['session']
+                    and (not native or offer['eligible'] and offer['sequence'] == self.sync.sequence())):
+                return offer
+        return None
 
     def context(self):
         return self.engine.state, self.engine.flow, peer_id(self.engine.session)
