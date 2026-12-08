@@ -261,3 +261,98 @@ def test_windows_macro_forwarding_and_trigger_passthrough_hooks(tmp_path, monkey
     assert backend.mouse_proc(0, 0x0201, ctypes.addressof(click_inj)) == 0
     drain()
     assert messages == []
+
+
+def test_windows_modifier_passthrough_ctrl_tab_pause_and_release(tmp_path, monkeypatch):
+    from mouseshare.input.windows import KeyHook, MouseHook, U
+
+    engine, backend, hook, raw, drain, cursor, messages = source(tmp_path, monkeypatch)
+    monkeypatch.setattr(U, 'CallNextHookEx', lambda *args: 0)
+    monkeypatch.setattr(
+        U, 'MapVirtualKeyW',
+        lambda vk, mode: {0x11: 0x1D, 0x12: 0x38, 0x09: 0x0F, 0x51: 0x10}.get(vk, 0),
+    )
+
+    hook(*cursor)
+    raw(8, 0)
+    drain()
+    engine.receive(dict(type='entered'))
+    assert engine.state == 'sending' and backend.captured
+    messages.clear()
+
+    backend.configure(forward_injected=True, passthrough_triggers=['右Alt', '右Ctrl', 'Pause', '右键'])
+
+    # Physical RAlt down/up (WM_SYSKEYDOWN / WM_KEYUP) passes completely to local macro software.
+    ralt_down = KeyHook(vkCode=0xA5, scanCode=0x38, flags=1, dwExtraInfo=0)
+    ralt_up = KeyHook(vkCode=0xA5, scanCode=0x38, flags=0x81, dwExtraInfo=0)
+    assert backend.key_proc(0, 0x0104, ctypes.addressof(ralt_down)) == 0
+    # Macro emits Alt+Q while RAlt is held.
+    lalt_inj = KeyHook(vkCode=0x12, scanCode=0, flags=0x10, dwExtraInfo=0)
+    q_inj = KeyHook(vkCode=0x51, scanCode=0, flags=0x10, dwExtraInfo=0)
+    assert backend.key_proc(0, 0x0104, ctypes.addressof(lalt_inj)) == 1
+    assert backend.key_proc(0, 0x0104, ctypes.addressof(q_inj)) == 1
+    assert backend.key_proc(0, 0x0105, ctypes.addressof(q_inj)) == 1
+    assert backend.key_proc(0, 0x0101, ctypes.addressof(lalt_inj)) == 1
+    assert backend.key_proc(0, 0x0101, ctypes.addressof(ralt_up)) == 0
+    drain()
+    assert messages == [
+        dict(type='key', key=226, down=True),
+        dict(type='key', key=20, down=True),
+        dict(type='key', key=20, down=False),
+        dict(type='key', key=226, down=False),
+    ]
+    assert not backend.keys and not backend.active_passthrough_keys
+
+    # Physical RCtrl down/up passes through; macro emits Ctrl+Tab completely to B.
+    messages.clear()
+    rctrl_down = KeyHook(vkCode=0xA3, scanCode=0x1D, flags=1, dwExtraInfo=0)
+    rctrl_up = KeyHook(vkCode=0xA3, scanCode=0x1D, flags=0x81, dwExtraInfo=0)
+    lctrl_inj = KeyHook(vkCode=0x11, scanCode=0, flags=0x10, dwExtraInfo=0)
+    tab_inj = KeyHook(vkCode=0x09, scanCode=0, flags=0x10, dwExtraInfo=0)
+    assert backend.key_proc(0, 0x0100, ctypes.addressof(rctrl_down)) == 0
+    assert backend.key_proc(0, 0x0100, ctypes.addressof(lctrl_inj)) == 1
+    assert backend.key_proc(0, 0x0100, ctypes.addressof(tab_inj)) == 1
+    assert backend.key_proc(0, 0x0101, ctypes.addressof(tab_inj)) == 1
+    assert backend.key_proc(0, 0x0101, ctypes.addressof(lctrl_inj)) == 1
+    assert backend.key_proc(0, 0x0101, ctypes.addressof(rctrl_up)) == 0
+    drain()
+    assert messages == [
+        dict(type='key', key=224, down=True),
+        dict(type='key', key=43, down=True),
+        dict(type='key', key=43, down=False),
+        dict(type='key', key=224, down=False),
+    ]
+    assert not backend.keys and not backend.active_passthrough_keys
+
+    # Physical Pause (vkCode=0x13, scanCode=0x45) passes through without colliding with NumLock (0xE045).
+    messages.clear()
+    pause_down = KeyHook(vkCode=0x13, scanCode=0x45, flags=0, dwExtraInfo=0)
+    pause_up = KeyHook(vkCode=0x13, scanCode=0x45, flags=0x80, dwExtraInfo=0)
+    numlock_down = KeyHook(vkCode=0x90, scanCode=0x45, flags=1, dwExtraInfo=0)
+    numlock_up = KeyHook(vkCode=0x90, scanCode=0x45, flags=0x81, dwExtraInfo=0)
+    assert backend.key_proc(0, 0x0100, ctypes.addressof(pause_down)) == 0
+    assert backend.key_proc(0, 0x0101, ctypes.addressof(pause_up)) == 0
+    assert backend.key_proc(0, 0x0100, ctypes.addressof(numlock_down)) == 1
+    assert backend.key_proc(0, 0x0101, ctypes.addressof(numlock_up)) == 1
+    drain()
+    assert messages == [dict(type='key', key=83, down=True), dict(type='key', key=83, down=False)]
+
+    # Right click passes through when configured, while left click still forwards to B.
+    messages.clear()
+    rbtn = MouseHook(flags=0, dwExtraInfo=0)
+    lbtn = MouseHook(flags=0, dwExtraInfo=0)
+    assert backend.mouse_proc(0, 0x0204, ctypes.addressof(rbtn)) == 0
+    assert backend.mouse_proc(0, 0x0205, ctypes.addressof(rbtn)) == 0
+    assert backend.mouse_proc(0, 0x0201, ctypes.addressof(lbtn)) == 1
+    assert backend.mouse_proc(0, 0x0202, ctypes.addressof(lbtn)) == 1
+    drain()
+    assert messages == [dict(type='button', button=1, down=True), dict(type='button', button=1, down=False)]
+
+    # Mid-macro panic releases B (sends 'release') and clears forwarded/passthrough state.
+    messages.clear()
+    assert backend.key_proc(0, 0x0104, ctypes.addressof(ralt_down)) == 0
+    assert backend.key_proc(0, 0x0104, ctypes.addressof(lalt_inj)) == 1
+    drain()
+    engine.handle_command(dict(action='panic'))
+    assert messages[-1] == dict(type='release')
+    assert not backend.forwarded_keys and not backend.active_passthrough_keys

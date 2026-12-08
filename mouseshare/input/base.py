@@ -27,6 +27,8 @@ class BaseBackend:
         self.forward_injected = False
         self.passthrough_buttons = frozenset()
         self.passthrough_keys = frozenset()
+        self.active_passthrough_buttons = set()
+        self.active_passthrough_keys = set()
         self.injected_keys = set()
         self.injected_buttons = set()
         self.inject_lock = threading.RLock()
@@ -88,18 +90,60 @@ class BaseBackend:
         self.passthrough_keys = keys
 
     def should_passthrough(self, event):
-        if not (self.captured and self.forward_injected):
+        if not self.captured:
             return False
-        if event["type"] == "button":
-            return event["button"] in self.passthrough_buttons
-        if event["type"] == "key":
+        kind = event["type"]
+        down = bool(event.get("down", True))
+        if kind == "button":
+            button = event["button"]
+            if not down:
+                if button in self.active_passthrough_buttons:
+                    return True
+                if not self.forward_injected or button in self.buttons:
+                    return False
+                return button in self.passthrough_buttons
+            if not self.forward_injected:
+                return False
+            if button in self.active_passthrough_buttons:
+                return True
+            return button in self.passthrough_buttons and button not in self.buttons
+        if kind == "key":
             key = event["key"]
-            if key not in self.passthrough_keys or key in self.hotkey_keys:
+            if not down:
+                if key in self.active_passthrough_keys:
+                    return True
+                if not self.forward_injected or key in self.keys or key in self.hotkey_keys:
+                    return False
+                return key in self.passthrough_keys
+            if not self.forward_injected:
+                return False
+            if key in self.active_passthrough_keys:
+                return True
+            if key not in self.passthrough_keys or key in self.hotkey_keys or key in self.keys:
                 return False
             if self.keys & CTRL and self.keys & ALT:
                 return False
             return True
         return False
+
+    def passthrough(self, event):
+        if not self.should_passthrough(event):
+            return False
+        kind = event["type"]
+        down = bool(event.get("down", True))
+        if kind == "button":
+            button = event["button"]
+            if down:
+                self.active_passthrough_buttons.add(button)
+            else:
+                self.active_passthrough_buttons.discard(button)
+        elif kind == "key":
+            key = event["key"]
+            if down:
+                self.active_passthrough_keys.add(key)
+            else:
+                self.active_passthrough_keys.discard(key)
+        return True
 
     def forwarded_injected(self, event):
         if not (self.captured and self.forward_injected):
@@ -128,6 +172,8 @@ class BaseBackend:
         if not enabled:
             self.forwarded_keys.clear()
             self.forwarded_buttons.clear()
+            self.active_passthrough_keys.clear()
+            self.active_passthrough_buttons.clear()
 
     def cursor_hidden(self, hidden):
         self.cursor_is_hidden = bool(hidden)

@@ -57,6 +57,7 @@ from .pointer_ui import RemotePointer
 from .security import Identity
 from .share_ui import SharePanel
 from .sharing import SharingService
+from .trigger_picker import TriggerPicker
 from .ui import (
     ACCENT,
     INK_2,
@@ -478,13 +479,13 @@ class MainWindow(QMainWindow):
         body.addWidget(text_label(tr('仅在控制另一台电脑时生效；关闭或回到本机后仍忽略软件注入，不会引发回环。'), 'hint', True))
         body.addSpacing(4)
         body.addWidget(text_label(tr('放行给本机宏软件的触发键'), 'section'))
-        self.passthrough_triggers = QLineEdit('; '.join(self.settings.get('passthrough_triggers', [])))
-        self.passthrough_triggers.setPlaceholderText('X1; X2; F1; F2')
-        self.passthrough_triggers.setEnabled(sys.platform == 'win32' and self.forward_injected.isChecked())
+        body.addWidget(text_label(tr('点击下方键盘或鼠标键选择（绿色为已选）；控制对方时这些键会交给本机宏软件触发。'), 'hint', True))
+        self.trigger_picker = TriggerPicker(self.settings.get('passthrough_triggers', []))
+        self.passthrough_triggers = self.trigger_picker.manual_input
+        self.trigger_picker.set_controls_enabled(sys.platform == 'win32' and self.forward_injected.isChecked())
         self.forward_injected.toggled.connect(
-            lambda checked: self.passthrough_triggers.setEnabled(sys.platform == 'win32' and checked))
-        body.addWidget(self.passthrough_triggers)
-        body.addWidget(text_label(tr('用英文分号分隔，支持 X1、X2（鼠标侧键）、Middle、F1–F12、A–Z、0–9、Num0–Num9 等；控制对方时这些键会交给本机宏软件触发。'), 'hint', True))
+            lambda checked: self.trigger_picker.set_controls_enabled(sys.platform == 'win32' and checked))
+        body.addWidget(self.trigger_picker)
         body.addWidget(text_label(tr('提示：适用于走系统模拟（SendInput／keybd_event）的普通模式宏；若对方目标窗口以管理员运行，对方电脑的 MouseShare 也需右键「以管理员身份运行」。'), 'hint', True))
         if sys.platform != 'win32':
             body.addWidget(text_label(tr('这台 {p0} 不使用 Windows 钩子；此项在 Windows 端设置。', p0=OS_NAMES.get(platform.system(), tr('电脑'))), 'hint', True))
@@ -512,6 +513,7 @@ class MainWindow(QMainWindow):
         self.update_map()
         self.update_actions()
         self.refresh_peers()
+        self.trigger_picker.retranslate()
         self.settings_changed()
         self.layout_editor.scene.update()
         if self.permission_guide:
@@ -977,7 +979,7 @@ class MainWindow(QMainWindow):
             from .startup import set_enabled
             if self.startup.isChecked() != self.settings.get("startup"):
                 set_enabled(self.startup.isChecked())
-            self.passthrough_triggers.setText('; '.join(canonical_triggers))
+            self.trigger_picker.set_triggers(canonical_triggers)
             self.settings.set(**self.form_values())
             self.engine.sync_backend_settings()
             self.engine.command("changed")

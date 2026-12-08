@@ -338,7 +338,7 @@ class WindowsBackend(BaseBackend):
             if injected:
                 if self.forwarded_injected(event):
                     return 1
-            elif self.should_passthrough(event):
+            elif self.passthrough(event):
                 return U.CallNextHookEx(None, code, msg, pointer)
             elif self.physical(event):
                 return 1
@@ -354,14 +354,21 @@ class WindowsBackend(BaseBackend):
                 if data.dwExtraInfo != MARKER:
                     injected = bool(data.flags & 0x10)
                     if not injected or (self.captured and self.forward_injected):
-                        scan = data.scanCode | (0xE000 if data.flags & 1 else 0)
-                        key = WIN_SCANS.get(scan)
-                        if key is None:
-                            # Some firmware / keyboard layouts omit a scan code.
-                            # Prefer the physical code, then ask Windows for its VK mapping.
-                            mapped = U.MapVirtualKeyW(data.vkCode, 4)
-                            extended = mapped | (0xE000 if data.flags & 1 else 0)
-                            key = WIN_SCANS.get(extended, WIN_SCANS.get(mapped))
+                        if data.vkCode == 0x13:
+                            key = 72
+                        elif data.vkCode == 0xA3 and data.scanCode in (0, 0x1D):
+                            key = 228
+                        elif data.vkCode == 0xA5 and data.scanCode in (0, 0x38):
+                            key = 230
+                        else:
+                            scan = data.scanCode | (0xE000 if data.flags & 1 else 0)
+                            key = WIN_SCANS.get(scan)
+                            if key is None:
+                                # Some firmware / keyboard layouts omit a scan code.
+                                # Prefer the physical code, then ask Windows for its VK mapping.
+                                mapped = U.MapVirtualKeyW(data.vkCode, 4)
+                                extended = mapped | (0xE000 if data.flags & 1 else 0)
+                                key = WIN_SCANS.get(extended, WIN_SCANS.get(mapped))
                         event = {"type": "key", "key": key, "down": msg in (0x0100, 0x0104)} if key else None
                         if injected:
                             if event and self.forwarded_injected(event):
@@ -369,7 +376,7 @@ class WindowsBackend(BaseBackend):
                             if key is None and self.captured:
                                 return 1
                         else:
-                            if event and self.should_passthrough(event):
+                            if event and self.passthrough(event):
                                 return U.CallNextHookEx(None, code, msg, pointer)
                             if event and self.physical(event):
                                 return 1
