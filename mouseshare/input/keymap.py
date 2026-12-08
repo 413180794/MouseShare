@@ -11,7 +11,7 @@ WIN_SCANS = {
     **{0x3B + i: 58 + i for i in range(10)}, 0x57: 68, 0x58: 69,
     0xE037: 70, 0x46: 71, 0xE052: 73, 0xE047: 74, 0xE049: 75,
     0xE053: 76, 0xE04F: 77, 0xE051: 78, 0xE04D: 79, 0xE04B: 80,
-    0xE050: 81, 0xE048: 82, 0x45: 83, 0xE045: 83, 0xE035: 84, 0x37: 85, 0x4A: 86,
+    0xE050: 81, 0xE048: 82, 0xE045: 83, 0x45: 83, 0xE035: 84, 0x37: 85, 0x4A: 86,
     0x4E: 87, 0xE01C: 88, 0x4F: 89, 0x50: 90, 0x51: 91, 0x4B: 92,
     0x4C: 93, 0x4D: 94, 0x47: 95, 0x48: 96, 0x49: 97, 0x52: 98, 0x53: 99,
     0x56: 100, 0xE05D: 101,
@@ -35,6 +35,42 @@ MAC_CODES = {
 }
 HID_TO_WIN = {hid: scan for scan, hid in WIN_SCANS.items()}
 HID_TO_MAC = {hid: code for code, hid in MAC_CODES.items()}
+
+# Unambiguous Win32 virtual keys (never shared with dedicated navigation keys).
+WIN_VK_DIRECT = {
+    0x13: 72,   # VK_PAUSE
+    0x60: 98,   # VK_NUMPAD0
+    0x61: 89,   # VK_NUMPAD1
+    0x62: 90,   # VK_NUMPAD2
+    0x63: 91,   # VK_NUMPAD3
+    0x64: 92,   # VK_NUMPAD4
+    0x65: 93,   # VK_NUMPAD5
+    0x66: 94,   # VK_NUMPAD6
+    0x67: 95,   # VK_NUMPAD7
+    0x68: 96,   # VK_NUMPAD8
+    0x69: 97,   # VK_NUMPAD9
+    0x6A: 85,   # VK_MULTIPLY
+    0x6B: 87,   # VK_ADD
+    0x6D: 86,   # VK_SUBTRACT
+    0x6E: 99,   # VK_DECIMAL
+    0x6F: 84,   # VK_DIVIDE
+    0x90: 83,   # VK_NUMLOCK
+}
+
+# Navigation/clear VKs when software injection omits scanCode (scanCode == 0).
+WIN_VK_ZERO_SCAN_NAV = {
+    0x0C: 93,   # VK_CLEAR (Numpad 5 with NumLock off)
+    0x21: 75,   # VK_PRIOR (PageUp)
+    0x22: 78,   # VK_NEXT (PageDown)
+    0x23: 77,   # VK_END
+    0x24: 74,   # VK_HOME
+    0x25: 80,   # VK_LEFT
+    0x26: 82,   # VK_UP
+    0x27: 79,   # VK_RIGHT
+    0x28: 81,   # VK_DOWN
+    0x2D: 73,   # VK_INSERT
+    0x2E: 76,   # VK_DELETE
+}
 
 TRIGGER_BUTTONS = {
     'rightclick': (2, 'RightClick'), 'mouseright': (2, 'RightClick'), 'rightbutton': (2, 'RightClick'),

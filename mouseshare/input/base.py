@@ -188,6 +188,14 @@ class BaseBackend:
         """Platforms may recover releases missed while native monitoring was interrupted."""
         return None
 
+    def lock_states(self):
+        """Return toggle-key states (e.g. num/caps/scroll) when supported by the platform."""
+        return {}
+
+    def sync_locks(self, states):
+        """Align local toggle-key states with the remote controller on entry."""
+        return None
+
     def clipboard_shortcut(self, action):
         # A clipboard callback runs on the GUI thread while the input owner can
         # release remote keys. Keep the entire synthetic chord atomic with both.

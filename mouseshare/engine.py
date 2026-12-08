@@ -429,6 +429,9 @@ class Engine:
         message = dict(type='enter', edge=side, position=ratio)
         if point and supports(session, 'monitors-v1'):
             message['point'] = point
+        locks = self.backend.lock_states()
+        if locks:
+            message['locks'] = locks
         self.send(message)
 
     def tick(self):
@@ -554,6 +557,11 @@ class Engine:
                                     project(entry_point(self.incoming_edge, message['position'], self.backend.bounds()), screen))
             self.typing_until = 0
             self.post_remote_position()
+            if message.get('locks'):
+                try:
+                    self.backend.sync_locks(message['locks'])
+                except OSError:
+                    pass
             self.input_epoch += 1
             self.state, self.route_edge = 'receiving', None
             self.send({'type': 'entered'})
