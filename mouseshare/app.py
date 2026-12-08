@@ -49,6 +49,7 @@ from .i18n_widgets import (
     retranslate_widgets,
 )
 from .input import create_backend
+from .input.keymap import parse_passthrough_triggers, split_trigger_text
 from .layout_ui import LayoutEditor
 from .network import Discovery, Network
 from .permissions import PermissionGuide
@@ -109,6 +110,7 @@ class MainWindow(QMainWindow):
         self.bridge.auxiliary.connect(self.engine_event)
         self.backend = create_backend(self.engine.enqueue)
         self.engine.backend = self.backend
+        self.engine.sync_backend_settings()
         if sys.platform == 'darwin' and not demo:
             self.backend.is_receiving = lambda: self.engine.state == 'receiving'
         self.network = Network(identity, settings, self.bridge.pair.emit,
@@ -468,6 +470,25 @@ class MainWindow(QMainWindow):
         self.device_info = text_label(tr('设备指纹  {p0}', p0=self.identity.id[:16]), "hint")
         body.addWidget(self.device_info)
         layout.addWidget(box)
+        box, body = card(tr('宏软件兼容 · Windows'), tr('控制另一台电脑时，将本机宏软件模拟出的键鼠输入转发给对方。'))
+        self.forward_injected = QCheckBox(tr('转发本机宏软件模拟输入'))
+        self.forward_injected.setChecked(self.settings.get('forward_injected', False))
+        self.forward_injected.setEnabled(sys.platform == 'win32')
+        body.addWidget(self.forward_injected)
+        body.addWidget(text_label(tr('仅在控制另一台电脑时生效；关闭或回到本机后仍忽略软件注入，不会引发回环。'), 'hint', True))
+        body.addSpacing(4)
+        body.addWidget(text_label(tr('放行给本机宏软件的触发键'), 'section'))
+        self.passthrough_triggers = QLineEdit('; '.join(self.settings.get('passthrough_triggers', [])))
+        self.passthrough_triggers.setPlaceholderText('X1; X2; F1; F2')
+        self.passthrough_triggers.setEnabled(sys.platform == 'win32' and self.forward_injected.isChecked())
+        self.forward_injected.toggled.connect(
+            lambda checked: self.passthrough_triggers.setEnabled(sys.platform == 'win32' and checked))
+        body.addWidget(self.passthrough_triggers)
+        body.addWidget(text_label(tr('用英文分号分隔，支持 X1、X2（鼠标侧键）、Middle、F1–F12、A–Z、0–9、Num0–Num9 等；控制对方时这些键会交给本机宏软件触发。'), 'hint', True))
+        body.addWidget(text_label(tr('提示：适用于走系统模拟（SendInput／keybd_event）的普通模式宏；若对方目标窗口以管理员运行，对方电脑的 MouseShare 也需右键「以管理员身份运行」。'), 'hint', True))
+        if sys.platform != 'win32':
+            body.addWidget(text_label(tr('这台 {p0} 不使用 Windows 钩子；此项在 Windows 端设置。', p0=OS_NAMES.get(platform.system(), tr('电脑'))), 'hint', True))
+        layout.addWidget(box)
         box, body = card(tr('随时收回控制'))
         body.setSpacing(10)
         modifiers = ["Control", "Option"] if sys.platform == "darwin" else ["Ctrl", "Alt"]
@@ -569,6 +590,8 @@ class MainWindow(QMainWindow):
                     sensitivity=self.speed.value(),
                     auto_fullscreen=self.fullscreen.isChecked(),
                     game_processes=[s.strip() for s in self.games.text().split(";") if s.strip()],
+                    forward_injected=self.forward_injected.isChecked(),
+                    passthrough_triggers=split_trigger_text(self.passthrough_triggers.text()),
                     startup=self.startup.isChecked(), swap_ctrl_meta=self.swap.isChecked(),
                     remote_pointer=self.pointer_highlight.isChecked(), pointer_color=self.pointer_color.currentData())
 
@@ -577,6 +600,7 @@ class MainWindow(QMainWindow):
         self.form_saved_once = False
         for signal in (self.device_name.textChanged, self.side.currentIndexChanged,
                        self.speed.valueChanged, self.fullscreen.toggled, self.games.textChanged,
+                       self.forward_injected.toggled, self.passthrough_triggers.textChanged,
                        self.startup.toggled, self.swap.toggled, self.pointer_highlight.toggled, self.pointer_color.currentIndexChanged):
             signal.connect(self.settings_changed)
         self.settings_changed()
@@ -943,11 +967,19 @@ class MainWindow(QMainWindow):
             self.notice(tr('请填写有效的本机名称。'))
             self.save_feedback(tr('请填写有效的本机名称。'), warning=True)
             return
+        _, _, canonical_triggers, invalid_triggers = parse_passthrough_triggers(self.passthrough_triggers.text())
+        if invalid_triggers:
+            message = tr('无法识别的触发键：{p0}', p0=', '.join(invalid_triggers))
+            self.notice(message)
+            self.save_feedback(message, warning=True)
+            return
         try:
             from .startup import set_enabled
             if self.startup.isChecked() != self.settings.get("startup"):
                 set_enabled(self.startup.isChecked())
+            self.passthrough_triggers.setText('; '.join(canonical_triggers))
             self.settings.set(**self.form_values())
+            self.engine.sync_backend_settings()
             self.engine.command("changed")
             self.device_info.setText(tr('设备指纹  {p0}', p0=self.identity.id[:16]))
             self.update_map()

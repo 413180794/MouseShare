@@ -111,7 +111,15 @@ class Engine:
     def command(self, action, **extra):
         self.enqueue(dict(type='command', action=action, **extra))
 
+    def sync_backend_settings(self):
+        if self.backend:
+            self.backend.configure(
+                forward_injected=bool(self.settings.get('forward_injected', False)),
+                passthrough_triggers=self.settings.get('passthrough_triggers', []),
+            )
+
     def start(self):
+        self.sync_backend_settings()
         self.thread = threading.Thread(target=self.run, daemon=True, name='input-owner')
         self.thread.start()
 
@@ -254,6 +262,7 @@ class Engine:
         elif action == 'panic':
             self.release(True)
         elif action == 'changed':
+            self.sync_backend_settings()
             self.release(True)
             self.announce()
         elif action == 'select_peer':
@@ -320,6 +329,8 @@ class Engine:
         return crossing(layout['nodes'], self.screens(), source, side, point) if layout else None
 
     def physical(self, event):
+        if event.get('_injected') and self.state not in {'sending', 'pending'}:
+            return
         if event['type'] == 'move' and (event.get('_epoch', self.input_epoch) != self.input_epoch
                 or self.state == 'local' and event.get('_captured', False)):
             return

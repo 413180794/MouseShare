@@ -189,3 +189,75 @@ def test_tagged_raw_and_own_warps_never_trigger_handoff(tmp_path, monkeypatch):
     drain()
     assert engine.state == 'local' and engine.handoff_attempts == 0
     assert engine.health()['edge_pressure_moves'] == 0
+
+
+def test_windows_macro_forwarding_and_trigger_passthrough_hooks(tmp_path, monkeypatch):
+    from mouseshare.input.windows import KeyHook, MouseHook, U
+
+    engine, backend, hook, raw, drain, cursor, messages = source(tmp_path, monkeypatch)
+    monkeypatch.setattr(U, 'CallNextHookEx', lambda *args: 0)
+    monkeypatch.setattr(U, 'MapVirtualKeyW', lambda vk, mode: {0x12: 0x38, 0x51: 0x10}.get(vk, 0))
+
+    # Enter sending state on peer.
+    hook(*cursor)
+    raw(8, 0)
+    drain()
+    engine.receive(dict(type='entered'))
+    assert engine.state == 'sending' and backend.captured
+    messages.clear()
+
+    # Default off: third-party injected Alt+Q and left click are ignored (passed locally, not sent).
+    alt_inj = KeyHook(vkCode=0x12, scanCode=0, flags=0x10, dwExtraInfo=0)
+    click_inj = MouseHook(flags=1, dwExtraInfo=0)
+    assert backend.key_proc(0, 0x0104, ctypes.addressof(alt_inj)) == 0
+    assert backend.mouse_proc(0, 0x0201, ctypes.addressof(click_inj)) == 0
+    drain()
+    assert messages == []
+
+    # Enable macro compatibility + passthrough for X1 and F1.
+    backend.configure(forward_injected=True, passthrough_triggers=['X1', 'F1'])
+
+    # Physical triggers pass through to local macro software without being forwarded to peer.
+    x1_down = MouseHook(mouseData=1 << 16, flags=0, dwExtraInfo=0)
+    x1_up = MouseHook(mouseData=1 << 16, flags=0, dwExtraInfo=0)
+    f1_down = KeyHook(vkCode=0x70, scanCode=0x3B, flags=0, dwExtraInfo=0)
+    assert backend.mouse_proc(0, 0x020B, ctypes.addressof(x1_down)) == 0
+    assert backend.mouse_proc(0, 0x020C, ctypes.addressof(x1_up)) == 0
+    assert backend.key_proc(0, 0x0100, ctypes.addressof(f1_down)) == 0
+    drain()
+    assert messages == []
+
+    # Own MARKER-tagged injections are still ignored to prevent loops.
+    own_key = KeyHook(vkCode=0x51, scanCode=0x10, flags=0x10, dwExtraInfo=MARKER)
+    own_click = MouseHook(flags=1, dwExtraInfo=MARKER)
+    assert backend.key_proc(0, 0x0100, ctypes.addressof(own_key)) == 0
+    assert backend.mouse_proc(0, 0x0201, ctypes.addressof(own_click)) == 0
+    drain()
+    assert messages == []
+
+    # Third-party injected Alt+Q (with scanCode=0 VK fallback) + click are forwarded and swallowed.
+    q_inj = KeyHook(vkCode=0x51, scanCode=0, flags=0x10, dwExtraInfo=0)
+    assert backend.key_proc(0, 0x0104, ctypes.addressof(alt_inj)) == 1
+    assert backend.key_proc(0, 0x0104, ctypes.addressof(q_inj)) == 1
+    assert backend.key_proc(0, 0x0105, ctypes.addressof(q_inj)) == 1
+    assert backend.key_proc(0, 0x0101, ctypes.addressof(alt_inj)) == 1
+    assert backend.mouse_proc(0, 0x0201, ctypes.addressof(click_inj)) == 1
+    assert backend.mouse_proc(0, 0x0202, ctypes.addressof(click_inj)) == 1
+    assert backend.mouse_proc(0, 0x0200, ctypes.addressof(click_inj)) == 1
+    drain()
+    assert messages == [
+        dict(type='key', key=226, down=True),
+        dict(type='key', key=20, down=True),
+        dict(type='key', key=20, down=False),
+        dict(type='key', key=226, down=False),
+        dict(type='button', button=1, down=True),
+        dict(type='button', button=1, down=False),
+    ]
+
+    # Once returned to local, third-party injected input is ignored again.
+    engine.receive(dict(type='return', position=0.5))
+    messages.clear()
+    assert backend.key_proc(0, 0x0100, ctypes.addressof(q_inj)) == 0
+    assert backend.mouse_proc(0, 0x0201, ctypes.addressof(click_inj)) == 0
+    drain()
+    assert messages == []

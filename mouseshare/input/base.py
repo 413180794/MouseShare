@@ -3,6 +3,7 @@ import threading
 import time
 
 from ..i18n import tr
+from .keymap import parse_passthrough_triggers
 
 MARKER = 0x4D534852
 CTRL = {224, 228}
@@ -21,6 +22,11 @@ class BaseBackend:
         self.error = ""
         self.keys = set()
         self.buttons = set()
+        self.forwarded_keys = set()
+        self.forwarded_buttons = set()
+        self.forward_injected = False
+        self.passthrough_buttons = frozenset()
+        self.passthrough_keys = frozenset()
         self.injected_keys = set()
         self.injected_buttons = set()
         self.inject_lock = threading.RLock()
@@ -75,8 +81,53 @@ class BaseBackend:
             self.capture(False)
         return captured and accepted is not False
 
+    def configure(self, *, forward_injected=False, passthrough_triggers=()):
+        buttons, keys, _, _ = parse_passthrough_triggers(passthrough_triggers)
+        self.forward_injected = bool(forward_injected)
+        self.passthrough_buttons = buttons
+        self.passthrough_keys = keys
+
+    def should_passthrough(self, event):
+        if not (self.captured and self.forward_injected):
+            return False
+        if event["type"] == "button":
+            return event["button"] in self.passthrough_buttons
+        if event["type"] == "key":
+            key = event["key"]
+            if key not in self.passthrough_keys or key in self.hotkey_keys:
+                return False
+            if self.keys & CTRL and self.keys & ALT:
+                return False
+            return True
+        return False
+
+    def forwarded_injected(self, event):
+        if not (self.captured and self.forward_injected):
+            return False
+        if event["type"] == "key":
+            key, down = event["key"], event["down"]
+            if 224 <= key <= 231 and down and key in self.forwarded_keys:
+                return True
+            if down:
+                self.forwarded_keys.add(key)
+            else:
+                self.forwarded_keys.discard(key)
+        elif event["type"] == "button":
+            if event["down"]:
+                self.forwarded_buttons.add(event["button"])
+            else:
+                self.forwarded_buttons.discard(event["button"])
+        accepted = self.emit({**event, "_injected": True})
+        if accepted is False:
+            self.capture(False)
+            return False
+        return True
+
     def capture(self, enabled):
         self.captured = enabled
+        if not enabled:
+            self.forwarded_keys.clear()
+            self.forwarded_buttons.clear()
 
     def cursor_hidden(self, hidden):
         self.cursor_is_hidden = bool(hidden)

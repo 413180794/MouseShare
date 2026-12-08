@@ -36,3 +36,74 @@ MAC_CODES = {
 HID_TO_WIN = {hid: scan for scan, hid in WIN_SCANS.items()}
 HID_TO_MAC = {hid: code for code, hid in MAC_CODES.items()}
 
+TRIGGER_BUTTONS = {
+    'middle': (3, 'Middle'), 'mouse3': (3, 'Middle'), 'mb3': (3, 'Middle'), '中键': (3, 'Middle'),
+    'x1': (4, 'X1'), 'mouse4': (4, 'X1'), 'mb4': (4, 'X1'), 'side1': (4, 'X1'), '侧键1': (4, 'X1'), '后退': (4, 'X1'),
+    'x2': (5, 'X2'), 'mouse5': (5, 'X2'), 'mb5': (5, 'X2'), 'side2': (5, 'X2'), '侧键2': (5, 'X2'), '前进': (5, 'X2'),
+}
+
+TRIGGER_KEYS = {
+    **{chr(ord('a') + i): (4 + i, chr(ord('A') + i)) for i in range(26)},
+    **{str(i): (29 + i, str(i)) for i in range(1, 10)},
+    '0': (39, '0'),
+    **{f'f{i}': (57 + i, f'F{i}') for i in range(1, 13)},
+    **{f'num{i}': (88 + i, f'Num{i}') for i in range(1, 10)},
+    'num0': (98, 'Num0'),
+    'num/': (84, 'NumDiv'), 'numdiv': (84, 'NumDiv'),
+    'num*': (85, 'NumMul'), 'nummul': (85, 'NumMul'),
+    'num-': (86, 'NumSub'), 'numsub': (86, 'NumSub'),
+    'num+': (87, 'NumAdd'), 'numadd': (87, 'NumAdd'),
+    'numenter': (88, 'NumEnter'),
+    'num.': (99, 'NumDot'), 'numdot': (99, 'NumDot'),
+    'enter': (40, 'Enter'), 'return': (40, 'Enter'),
+    'esc': (41, 'Esc'), 'escape': (41, 'Esc'),
+    'backspace': (42, 'Backspace'),
+    'tab': (43, 'Tab'),
+    'space': (44, 'Space'), '空格': (44, 'Space'),
+    '`': (53, 'Grave'), '~': (53, 'Grave'), 'grave': (53, 'Grave'), 'tilde': (53, 'Grave'),
+    'capslock': (57, 'CapsLock'), 'caps': (57, 'CapsLock'),
+    'scrolllock': (71, 'ScrollLock'),
+    'insert': (73, 'Insert'), 'ins': (73, 'Insert'),
+    'home': (74, 'Home'),
+    'pageup': (75, 'PageUp'), 'pgup': (75, 'PageUp'),
+    'delete': (76, 'Delete'), 'del': (76, 'Delete'),
+    'end': (77, 'End'),
+    'pagedown': (78, 'PageDown'), 'pgdn': (78, 'PageDown'),
+    'right': (79, 'Right'), 'left': (80, 'Left'), 'down': (81, 'Down'), 'up': (82, 'Up'),
+}
+
+
+def split_trigger_text(text: str) -> list[str]:
+    if not text:
+        return []
+    normalized = text
+    for sep in ('；', ',', '，'):
+        normalized = normalized.replace(sep, ';')
+    return [part.strip() for part in normalized.split(';') if part.strip()]
+
+
+def parse_passthrough_triggers(tokens) -> tuple[frozenset[int], frozenset[int], list[str], list[str]]:
+    buttons, keys, canonical, invalid = set(), set(), [], []
+    seen = set()
+    items = split_trigger_text(tokens) if isinstance(tokens, str) else list(tokens or ())
+    for raw in items:
+        token = str(raw).strip()
+        if not token:
+            continue
+        lookup = token.casefold().replace(' ', '').replace('-', '').replace('_', '')
+        if lookup in TRIGGER_BUTTONS:
+            code, label = TRIGGER_BUTTONS[lookup]
+            buttons.add(code)
+            if label not in seen:
+                seen.add(label)
+                canonical.append(label)
+        elif lookup in TRIGGER_KEYS:
+            code, label = TRIGGER_KEYS[lookup]
+            keys.add(code)
+            if label not in seen:
+                seen.add(label)
+                canonical.append(label)
+        else:
+            invalid.append(token)
+    return frozenset(buttons), frozenset(keys), canonical, invalid
+

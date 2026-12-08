@@ -232,7 +232,7 @@ class WindowsBackend(BaseBackend):
     def capture(self, enabled):
         if enabled:
             self._cursor_shield.set_enabled(True)
-        self.captured = bool(enabled)
+        super().capture(bool(enabled))
         if not enabled:
             self._cursor_shield.set_enabled(False)
         self.raw_absolute.clear()
@@ -307,7 +307,8 @@ class WindowsBackend(BaseBackend):
                     # baseline, while remaining invisible to physical input.
                     self.last = (data.pt.x, data.pt.y)
                 return U.CallNextHookEx(None, code, msg, pointer)
-            if data.flags & 1:
+            injected = bool(data.flags & 1)
+            if injected and not (self.captured and self.forward_injected):
                 return U.CallNextHookEx(None, code, msg, pointer)
             x, y = data.pt.x, data.pt.y
             if msg == 0x0200:
@@ -334,7 +335,12 @@ class WindowsBackend(BaseBackend):
                 else:
                     return U.CallNextHookEx(None, code, msg, pointer)
                 event = {"type": "button", "button": button, "down": down}
-            if self.physical(event):
+            if injected:
+                if self.forwarded_injected(event):
+                    return 1
+            elif self.should_passthrough(event):
+                return U.CallNextHookEx(None, code, msg, pointer)
+            elif self.physical(event):
                 return 1
         except Exception:
             self.captured = False
@@ -345,20 +351,30 @@ class WindowsBackend(BaseBackend):
         if code >= 0:
             try:
                 data = C.cast(pointer, C.POINTER(KeyHook)).contents
-                if data.dwExtraInfo != MARKER and not data.flags & 0x10:
-                    scan = data.scanCode | (0xE000 if data.flags & 1 else 0)
-                    key = WIN_SCANS.get(scan)
-                    if key is None:
-                        # Some firmware / keyboard layouts omit a scan code.
-                        # Prefer the physical code, then ask Windows for its VK mapping.
-                        mapped = U.MapVirtualKeyW(data.vkCode, 4)
-                        extended = mapped | (0xE000 if data.flags & 1 else 0)
-                        key = WIN_SCANS.get(extended, WIN_SCANS.get(mapped))
-                    if key and self.physical({"type": "key", "key": key,
-                                              "down": msg in (0x0100, 0x0104)}):
-                        return 1
-                    if key is None and self.captured:
-                        return 1
+                if data.dwExtraInfo != MARKER:
+                    injected = bool(data.flags & 0x10)
+                    if not injected or (self.captured and self.forward_injected):
+                        scan = data.scanCode | (0xE000 if data.flags & 1 else 0)
+                        key = WIN_SCANS.get(scan)
+                        if key is None:
+                            # Some firmware / keyboard layouts omit a scan code.
+                            # Prefer the physical code, then ask Windows for its VK mapping.
+                            mapped = U.MapVirtualKeyW(data.vkCode, 4)
+                            extended = mapped | (0xE000 if data.flags & 1 else 0)
+                            key = WIN_SCANS.get(extended, WIN_SCANS.get(mapped))
+                        event = {"type": "key", "key": key, "down": msg in (0x0100, 0x0104)} if key else None
+                        if injected:
+                            if event and self.forwarded_injected(event):
+                                return 1
+                            if key is None and self.captured:
+                                return 1
+                        else:
+                            if event and self.should_passthrough(event):
+                                return U.CallNextHookEx(None, code, msg, pointer)
+                            if event and self.physical(event):
+                                return 1
+                            if key is None and self.captured:
+                                return 1
             except Exception:
                 self.captured = False
                 self.emit({"type": "command", "action": "panic"})
