@@ -4,6 +4,7 @@ import threading
 import time
 import uuid
 
+from .pointer_trace import trace
 from .i18n import tr
 from .displays import crossing, native, normalized, project
 from .protocol import OPPOSITE
@@ -37,7 +38,7 @@ class Engine:
         self.local_id, self.auxiliary = local_id, auxiliary
         self.backend = self.session = None
         self.sessions, self.availability, self.paste_ready = {}, {}, {}
-        self.participants = set()
+        self.participants = {}
         self.flow = None
         self.controller = False
         self.state = 'local'
@@ -46,7 +47,10 @@ class Engine:
         self.auto_reason = self.error = ''
         self.route_edge = None
         self.input_epoch = 0
+        self.input_revision = 0
         self.last_position = self.remote_position = (0, 0)
+        self.posted_position = self.remote_position
+        self.typing_until = 0
         self.incoming_edge = 'left'
         self.handoff_side, self.handoff_ratio = settings.get('side'), 0.5
         self.pending_since = self.last_auto = 0
@@ -58,6 +62,8 @@ class Engine:
         self.last_screen = None
         self.last_tick = self.clock()
         self.handoff_attempts = self.handoff_timeouts = 0
+        self.receiving_local_keydowns = self.stationary_moves_skipped = 0
+        self.ignored_edge_requests = 0
         self.handoff_durations = collections.deque(maxlen=64)
         self.pending_moves_discarded = 0
         self.health_transitions = collections.deque(maxlen=32)
@@ -105,7 +111,15 @@ class Engine:
     def command(self, action, **extra):
         self.enqueue(dict(type='command', action=action, **extra))
 
+    def sync_backend_settings(self):
+        if self.backend:
+            self.backend.configure(
+                forward_injected=bool(self.settings.get('forward_injected', False)),
+                passthrough_triggers=self.settings.get('passthrough_triggers', []),
+            )
+
     def start(self):
+        self.sync_backend_settings()
         self.thread = threading.Thread(target=self.run, daemon=True, name='input-owner')
         self.thread.start()
 
@@ -127,6 +141,8 @@ class Engine:
                 self.status()
 
     def send(self, message):
+        if message['type'] == 'move':
+            trace.record('send_move', dx=message['dx'], dy=message['dy'], state=self.state)
         if self.flow and message['type'] not in {'available', 'blocked'}:
             message = {**message, 'flow': self.flow}
         if self.session and self.session.send(message):
@@ -148,9 +164,10 @@ class Engine:
 
     def release(self, tell_peer=True, *, return_edge=None, return_ratio=None, return_point=None):
         prior, flow = self.state, self.flow
-        targets = [self.sessions[k] for k in self.participants if k in self.sessions] if self.controller else []
+        targets = list(self.participants.values()) if self.controller else []
         if self.session and self.session not in targets:
             targets.append(self.session)
+        trace.record('release', prior=prior, tell_peer=tell_peer)
         self.state = 'local'
         self.input_epoch += 1
         self.route_edge = None
@@ -214,7 +231,7 @@ class Engine:
         elif kind == 'disconnected':
             session = event['session']
             key = peer_id(session)
-            if self.session is session or key in self.participants:
+            if self.session is session or self.participants.get(key) is session:
                 self.release(True)
             if self.sessions.get(key) is session:
                 self.sessions.pop(key, None)
@@ -245,6 +262,7 @@ class Engine:
         elif action == 'panic':
             self.release(True)
         elif action == 'changed':
+            self.sync_backend_settings()
             self.release(True)
             self.announce()
         elif action == 'select_peer':
@@ -311,17 +329,38 @@ class Engine:
         return crossing(layout['nodes'], self.screens(), source, side, point) if layout else None
 
     def physical(self, event):
+        if event.get('_injected') and self.state not in {'sending', 'pending'}:
+            return
         if event['type'] == 'move' and (event.get('_epoch', self.input_epoch) != self.input_epoch
                 or self.state == 'local' and event.get('_captured', False)):
             return
         self.activity(event)
         kind = event['type']
+        if kind == 'key' and self.state in {'receiving', 'standby'}:
+            trace.record('local_key', down=event['down'], state=self.state)
         if self.state in {'receiving', 'standby'}:
-            self.release(True)
-            if kind != 'move':
+            if kind == 'key' and self.state == 'receiving' and not self.backend.local_keyboard_reclaims:
+                if event['down']:
+                    self.receiving_local_keydowns += 1
+                    if event['key'] < 224:
+                        self.typing_until = self.clock() + 0.15
                 return
+            if kind in {'key', 'button'}:
+                reclaim = event['down']
+            else:
+                reclaim = not event.get('_momentum') and (
+                    event['dx'] or event['dy'] or event.get('_last_dx') or event.get('_last_dy'))
+            if reclaim:
+                self.release(True)
+            # A move that reclaimed the pointer belongs to the previous flow.
+            # A fresh local move can cross immediately, even at the same edge.
+            return
         if self.state in {'sending', 'pending'}:
             message = {k: v for k, v in event.items() if k not in {'x', 'y'} and not k.startswith('_')}
+            if kind in {'key', 'button'}:
+                self.input_revision += 1
+            elif kind == 'move' and supports(self.session, 'edge-input-v1'):
+                message['input_revision'] = self.input_revision
             if kind in {'move', 'scroll'}:
                 limit = 8192 if kind == 'move' else 100
                 for axis in ('dx', 'dy'):
@@ -372,11 +411,12 @@ class Engine:
 
     def begin(self, session, side, ratio, *, keep_capture=False, point=None):
         self.handoff_attempts += 1
+        self.input_revision += 1
         if not keep_capture:
             self.input_epoch += 1
             self.flow = uuid.uuid4().hex if supports(session, 'multi-v1') else None
             self.controller = True
-            self.participants = {peer_id(session)}
+            self.participants = {peer_id(session): session}
             self.backend.capture(True)
         self.session = session
         self.peer_available = self.availability.get(peer_id(session), self.peer_available)
@@ -389,11 +429,16 @@ class Engine:
         message = dict(type='enter', edge=side, position=ratio)
         if point and supports(session, 'monitors-v1'):
             message['point'] = point
+        locks = self.backend.lock_states()
+        if locks:
+            message['locks'] = locks
         self.send(message)
 
     def tick(self):
         now = self.clock()
         self.last_tick = now
+        if self.state == 'receiving' and self.remote_position != self.posted_position and now >= self.typing_until:
+            self.post_remote_position()
         if now-self.last_auto > 0.5:
             self.last_auto = now
             if self.state == 'local' and (self.backend.keys or self.backend.buttons):
@@ -441,9 +486,13 @@ class Engine:
         else:
             blocker = 'away-from-connected-edge'
         return dict(blocker=blocker, engine_age_ms=round(max(0, now-self.last_tick)*1000),
+                    connected_peers=len(self.sessions), peer_available=self.peer_available,
+                    receiving_local_keydowns=self.receiving_local_keydowns,
+                    stationary_moves_skipped=self.stationary_moves_skipped,
                     physical_keys=len(self.backend.keys), physical_buttons=len(self.backend.buttons),
                     injected_keys=len(self.backend.injected_keys), injected_buttons=len(self.backend.injected_buttons),
                     attempts=self.handoff_attempts, timeouts=self.handoff_timeouts,
+                    ignored_edge_requests=self.ignored_edge_requests,
                     handoff_ms=list(self.handoff_durations), pending_moves_discarded=self.pending_moves_discarded,
                     edge_pressure_moves=getattr(self.backend, 'edge_pressure_moves', 0),
                     stationary_hook_moves=getattr(self.backend, 'stationary_hook_moves', 0),
@@ -456,6 +505,8 @@ class Engine:
     def receive(self, message, session=None):
         session = session or self.session
         kind, key = message['type'], peer_id(session)
+        if kind in {'enter', 'entered', 'release', 'return', 'route', 'standby', 'blocked', 'available'}:
+            trace.record('receive_control', kind=kind, state=self.state)
         if kind == 'screen' and supports(session, 'monitors-v1'):
             from .displays import validate_screen
             screen = validate_screen(message.get('screen'))
@@ -470,7 +521,7 @@ class Engine:
             self.availability[key] = kind == 'available'
             if session is self.session:
                 self.peer_available = kind == 'available'
-            if kind == 'blocked' and (session is self.session or key in self.participants):
+            if kind == 'blocked' and (session is self.session or self.participants.get(key) is session):
                 self.release(True)
             return
         if kind == 'paste_ready':
@@ -504,14 +555,28 @@ class Engine:
             self.remote_position = (native(message['point'], screen) if message.get('point')
                                     and supports(session, 'monitors-v1') else
                                     project(entry_point(self.incoming_edge, message['position'], self.backend.bounds()), screen))
-            self.backend.move(*self.remote_position)
+            self.typing_until = 0
+            self.post_remote_position()
+            if message.get('locks'):
+                try:
+                    self.backend.sync_locks(message['locks'])
+                except OSError:
+                    pass
             self.input_epoch += 1
             self.state, self.route_edge = 'receiving', None
             self.send({'type': 'entered'})
             return
-        active = session is self.session or self.controller and key in self.participants
+        active = session is self.session or self.controller and self.participants.get(key) is session
         if not active or not self.flow_matches(message, session):
             return
+        # An edge reply can cross a later key press (or a complete double tap)
+        # in flight. Only the controller can tell if the triggering move is current.
+        if kind in {'route', 'return'} and 'input_revision' in message:
+            if (not self.controller or self.state != 'sending' or session is not self.session
+                    or message['input_revision'] != self.input_revision
+                    or self.backend.keys or self.backend.buttons):
+                self.ignored_edge_requests += 1
+                return
         if kind in {'release', 'return'}:
             ratio = message.get('position') if kind == 'return' else None
             layout = self.layout()
@@ -540,15 +605,19 @@ class Engine:
         elif self.state == 'receiving' and self.available:
             self.activity(message)
             if kind == 'move':
-                self.remote_move(message['dx'], message['dy'])
+                self.remote_move(message['dx'], message['dy'], message.get('input_revision'))
             elif kind == 'key':
                 code = message['key']
                 if self.settings.get('swap_ctrl_meta', False):
                     code = {224: 227, 227: 224, 228: 231, 231: 228}.get(code, code)
                 self.backend.key(code, message['down'])
             elif kind == 'button':
-                self.backend.button(message['button'], message['down'])
+                if self.remote_position != self.posted_position:
+                    self.post_remote_position()
+                self.backend.button_at(message['button'], message['down'], self.remote_position)
             elif kind == 'scroll':
+                if self.remote_position != self.posted_position:
+                    self.post_remote_position()
                 self.backend.scroll(message['dx'], message['dy'])
 
     def route(self, message, session):
@@ -570,19 +639,35 @@ class Engine:
         if not destination or not supports(destination, 'multi-v1') or not self.availability.get(key):
             return
         self.send({'type': 'standby'})
-        self.participants.add(key)
+        self.participants[key] = destination
         self.begin(destination, message['edge'], ratio, keep_capture=True, point=mapped[2] if mapped else None)
 
-    def remote_move(self, dx, dy):
+    def post_remote_position(self):
+        self.backend.move(*self.remote_position)
+        self.posted_position = self.remote_position
+
+    def remote_move(self, dx, dy, input_revision=None):
         if self.state != 'receiving':
             return
         speed = self.settings.get('sensitivity')
         x, y = self.remote_position
         screen = self.backend.screen_info()
         x, y = project((x+dx*speed, y+dy*speed), screen)
+        trace.record('receive_move', dx=dx, dy=dy, x=x, y=y, previous_x=self.remote_position[0],
+                     previous_y=self.remote_position[1])
         bounds = self.backend.monitor_at((x, y)) if self.layout() else self.backend.bounds()
+        # Even a same-position Quartz mouseMoved can wake a cursor hidden by
+        # typing. Edge pressure still needs routing, and drags need delivery.
         self.remote_position = x, y
-        self.backend.move(x, y)
+        distance = max(abs(x - self.posted_position[0]), abs(y - self.posted_position[1]))
+        if self.backend.injected_buttons or distance and (distance > 1 or self.clock() >= self.typing_until):
+            self.post_remote_position()
+        elif distance:
+            # Keep the exact target. A reversal cancels jitter, further motion,
+            # a click, or the end of the typing window delivers a fine adjustment.
+            trace.record('typing_move_deferred', x=x, y=y)
+        else:
+            self.stationary_moves_skipped += 1
         layout = self.layout()
         candidates = []
         for side in self.edge_candidates((x, y), bounds):
@@ -592,18 +677,26 @@ class Engine:
             target = mapped[:2] if mapped else None
             if outward and (target if layout else side == self.incoming_edge):
                 candidates.append((side, ratio, target))
-        if len(candidates) == 1 and not self.backend.injected_keys and not self.backend.injected_buttons:
+        if len(candidates) == 1 and not (self.backend.keys or self.backend.buttons
+                                        or self.backend.injected_keys or self.backend.injected_buttons):
             side, ratio, target = candidates[0]
-            contact = (side, target[0] if target else '')
+            contact = (side, target[0] if target else '', input_revision)
             if self.route_edge != contact:
                 self.route_edge = contact
                 if layout and self.flow:
                     message = dict(type='route', edge=side, position=ratio, target=target[0])
                     if supports(self.session, 'monitors-v1'):
                         message['point'] = normalized((x, y), screen)
-                    self.send(message)
                 elif side == self.incoming_edge:
-                    self.send(dict(type='return', position=ratio))
+                    message = dict(type='return', position=ratio)
+                else:
+                    return
+                if input_revision is not None:
+                    message['input_revision'] = input_revision
+                self.send(message)
+                # Revised senders confirm both kinds of request with release
+                # (or standby). Legacy two-machine returns complete immediately.
+                if message['type'] == 'return' and input_revision is None:
                     self.release(False)
         else:
             self.route_edge = None
@@ -620,6 +713,8 @@ class Engine:
                      error=self.error or (self.backend.error if self.backend else ''), active_peer=peer_id(self.session),
                      peers=len(self.sessions), native_paste_ready=self.paste_ready.get(peer_id(self.session), False))
         if state != self.last_status:
+            if self.last_status is None or state['state'] != self.last_status['state']:
+                trace.record('state', state=self.state, captured=self.backend.captured)
             self.last_status = state
             self.notify(state)
 

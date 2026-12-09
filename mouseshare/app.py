@@ -1,6 +1,7 @@
 """Qt desktop control panel. All data-plane input handling runs off the GUI thread."""
 import argparse
 import ctypes
+import json
 import os
 import platform
 import socket
@@ -21,6 +22,7 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
 )
 
+from .pointer_trace import trace
 from . import __version__
 from .branding import app_icon, line_icon, tray_icon
 from .clipboard import ClipboardSync
@@ -47,6 +49,7 @@ from .i18n_widgets import (
     retranslate_widgets,
 )
 from .input import create_backend
+from .input.keymap import parse_passthrough_triggers, split_trigger_text
 from .layout_ui import LayoutEditor
 from .network import Discovery, Network
 from .permissions import PermissionGuide
@@ -54,6 +57,7 @@ from .pointer_ui import RemotePointer
 from .security import Identity
 from .share_ui import SharePanel
 from .sharing import SharingService
+from .trigger_picker import TriggerPicker
 from .ui import (
     ACCENT,
     INK_2,
@@ -73,7 +77,8 @@ OS_NAMES = {'Darwin': 'macOS', 'Windows': 'Windows', 'Linux': 'Linux'}
 def shortcut(action):
     if sys.platform.startswith('linux'):
         return 'Ctrl+Alt+Shift+' + ('Esc' if action == 'panic' else 'G')
-    return 'Ctrl+Alt+' + ('Esc' if action == 'panic' else 'F12')
+    modifiers = 'Control+Option+' if sys.platform == 'darwin' else 'Ctrl+Alt+'
+    return modifiers + ('Esc' if action == 'panic' else 'F12')
 
 
 class Bridge(QObject):
@@ -106,6 +111,9 @@ class MainWindow(QMainWindow):
         self.bridge.auxiliary.connect(self.engine_event)
         self.backend = create_backend(self.engine.enqueue)
         self.engine.backend = self.backend
+        self.engine.sync_backend_settings()
+        if sys.platform == 'darwin' and not demo:
+            self.backend.is_receiving = lambda: self.engine.state == 'receiving'
         self.network = Network(identity, settings, self.bridge.pair.emit,
                                lambda s: self.engine.enqueue({"type": "connected", "session": s}),
                                lambda s, m: self.engine.enqueue({"type": "network", "session": s, "message": m}),
@@ -463,6 +471,25 @@ class MainWindow(QMainWindow):
         self.device_info = text_label(tr('设备指纹  {p0}', p0=self.identity.id[:16]), "hint")
         body.addWidget(self.device_info)
         layout.addWidget(box)
+        box, body = card(tr('宏软件兼容 · Windows'), tr('控制另一台电脑时，将本机宏软件模拟出的键鼠输入转发给对方。'))
+        self.forward_injected = QCheckBox(tr('转发本机宏软件模拟输入'))
+        self.forward_injected.setChecked(self.settings.get('forward_injected', False))
+        self.forward_injected.setEnabled(sys.platform == 'win32')
+        body.addWidget(self.forward_injected)
+        body.addWidget(text_label(tr('仅在控制另一台电脑时生效；关闭或回到本机后仍忽略软件注入，不会引发回环。'), 'hint', True))
+        body.addSpacing(4)
+        body.addWidget(text_label(tr('放行给本机宏软件的触发键'), 'section'))
+        body.addWidget(text_label(tr('点击下方键盘或鼠标键选择（绿色为已选）；控制对方时这些键会交给本机宏软件触发。'), 'hint', True))
+        self.trigger_picker = TriggerPicker(self.settings.get('passthrough_triggers', []))
+        self.passthrough_triggers = self.trigger_picker.manual_input
+        self.trigger_picker.set_controls_enabled(sys.platform == 'win32' and self.forward_injected.isChecked())
+        self.forward_injected.toggled.connect(
+            lambda checked: self.trigger_picker.set_controls_enabled(sys.platform == 'win32' and checked))
+        body.addWidget(self.trigger_picker)
+        body.addWidget(text_label(tr('提示：适用于走系统模拟（SendInput／keybd_event）的普通模式宏；若对方目标窗口以管理员运行，对方电脑的 MouseShare 也需右键「以管理员身份运行」。'), 'hint', True))
+        if sys.platform != 'win32':
+            body.addWidget(text_label(tr('这台 {p0} 不使用 Windows 钩子；此项在 Windows 端设置。', p0=OS_NAMES.get(platform.system(), tr('电脑'))), 'hint', True))
+        layout.addWidget(box)
         box, body = card(tr('随时收回控制'))
         body.setSpacing(10)
         modifiers = ["Control", "Option"] if sys.platform == "darwin" else ["Ctrl", "Alt"]
@@ -486,6 +513,7 @@ class MainWindow(QMainWindow):
         self.update_map()
         self.update_actions()
         self.refresh_peers()
+        self.trigger_picker.retranslate()
         self.settings_changed()
         self.layout_editor.scene.update()
         if self.permission_guide:
@@ -564,6 +592,8 @@ class MainWindow(QMainWindow):
                     sensitivity=self.speed.value(),
                     auto_fullscreen=self.fullscreen.isChecked(),
                     game_processes=[s.strip() for s in self.games.text().split(";") if s.strip()],
+                    forward_injected=self.forward_injected.isChecked(),
+                    passthrough_triggers=split_trigger_text(self.passthrough_triggers.text()),
                     startup=self.startup.isChecked(), swap_ctrl_meta=self.swap.isChecked(),
                     remote_pointer=self.pointer_highlight.isChecked(), pointer_color=self.pointer_color.currentData())
 
@@ -572,6 +602,7 @@ class MainWindow(QMainWindow):
         self.form_saved_once = False
         for signal in (self.device_name.textChanged, self.side.currentIndexChanged,
                        self.speed.valueChanged, self.fullscreen.toggled, self.games.textChanged,
+                       self.forward_injected.toggled, self.passthrough_triggers.textChanged,
                        self.startup.toggled, self.swap.toggled, self.pointer_highlight.toggled, self.pointer_color.currentIndexChanged):
             signal.connect(self.settings_changed)
         self.settings_changed()
@@ -630,7 +661,7 @@ class MainWindow(QMainWindow):
         elif state.get("state") == "sending":
             hint = tr('从对方屏幕原路返回即可收回')
         elif state.get("state") == "receiving":
-            hint = tr('操作本机实体键鼠可立即收回')
+            hint = tr('按 {p0} 收回控制', p0=shortcut('panic'))
         elif self.engine.layout():
             hint = tr('按屏幕布局，从相接的边缘跨屏；离线设备处会停止')
         else:
@@ -702,7 +733,8 @@ class MainWindow(QMainWindow):
         elif state["state"] == "sending":
             title, detail = tr('正在控制另一台电脑'), tr('键鼠输出到 {p0}。从对方屏幕原路返回即可收回。', p0=peer)
         elif state["state"] == "receiving":
-            title, detail = tr('正在接收远端键鼠'), tr('由 {p0} 控制。操作本机实体键鼠可立即收回。', p0=peer)
+            title = tr('正在接收远端键鼠')
+            detail = tr('由 {p0} 控制。移动本机鼠标或按 {p1} 收回。', p0=peer, p1=shortcut('panic'))
         elif state["state"] == "standby":
             title, detail = tr('控制已交接到下一台电脑'), tr('本机光标已隐藏。操作实体键鼠或按收回快捷键可恢复。')
         elif state["connected"]:
@@ -810,11 +842,12 @@ class MainWindow(QMainWindow):
                      if button.isChecked()), None)
 
     def save_diagnostics(self):
+        trace.flush()
         # Opt-in local health snapshot, without keys, pointer paths or peer IDs.
         if self.demo or not (getattr(self, 'diagnostics_requested', False) or self.settings.get("diagnostics", False)):
             return
-        import json
         report = {"version": __version__, "state": self.engine.state,
+                  "pointer_ring_paints": self.remote_pointer.paint_count,
                   "captured": self.backend.captured, "ready": self.backend.ready(),
                   "error": self.backend.error,
                   "captured_moves": getattr(self.backend, "captured_moves", 0),
@@ -936,11 +969,19 @@ class MainWindow(QMainWindow):
             self.notice(tr('请填写有效的本机名称。'))
             self.save_feedback(tr('请填写有效的本机名称。'), warning=True)
             return
+        _, _, canonical_triggers, invalid_triggers = parse_passthrough_triggers(self.passthrough_triggers.text())
+        if invalid_triggers:
+            message = tr('无法识别的触发键：{p0}', p0=', '.join(invalid_triggers))
+            self.notice(message)
+            self.save_feedback(message, warning=True)
+            return
         try:
             from .startup import set_enabled
             if self.startup.isChecked() != self.settings.get("startup"):
                 set_enabled(self.startup.isChecked())
+            self.trigger_picker.set_triggers(canonical_triggers)
             self.settings.set(**self.form_values())
+            self.engine.sync_backend_settings()
             self.engine.command("changed")
             self.device_info.setText(tr('设备指纹  {p0}', p0=self.identity.id[:16]))
             self.update_map()
@@ -993,6 +1034,7 @@ class MainWindow(QMainWindow):
             self.engine.stop()
             self.discovery.stop()
             self.network.stop()
+        trace.flush()
         self.tray.hide()
 
 
@@ -1005,6 +1047,8 @@ def main():
     parser.add_argument('--drop-smoke-test', action='store_true', help='Validate native blur and clean up without hooks or network')
     parser.add_argument('--paste-to', help='Receive offered files into this existing local folder')
     parser.add_argument('--diagnostics', action='store_true', help='Write local input health counts without key values')
+    parser.add_argument('--pointer-trace', action='store_true',
+                        help='Log bounded local cursor coordinates, ownership and key timing during diagnosis')
     args = parser.parse_args()
     set_language('system')
     if sys.platform == "win32":
@@ -1028,6 +1072,8 @@ def main():
             backend = create_backend(lambda event: True)
             assert backend.bounds()[2] > 0
             assert isinstance(backend.permissions(), bool)
+            if sys.platform == 'darwin':
+                print(json.dumps(backend.permission_status()), flush=True)
         # Fail packaging if the translation catalog was omitted or is unreadable.
         settings_language = language()
         for preference, expected in [('en', 'Preferences'), ('zh_CN', '共享设置')]:
@@ -1045,7 +1091,8 @@ def main():
     existing.connectToServer(name)
     if existing.waitForConnected(400):
         from .context_menu import request, diagnostics_request
-        existing.write(diagnostics_request(True) if args.diagnostics else request(args.paste_to))
+        existing.write(diagnostics_request(True, pointer=True) if args.pointer_trace else
+                       diagnostics_request(True) if args.diagnostics else request(args.paste_to))
         existing.waitForBytesWritten(300)
         return 0
     QLocalServer.removeServer(name)
@@ -1056,8 +1103,10 @@ def main():
         return 1
     try:
         settings = Settings()
+        if args.pointer_trace and not args.demo:
+            trace.enable(settings.directory)
         window = MainWindow(settings, Identity(settings.directory), args.demo)
-        window.diagnostics_requested = args.diagnostics
+        window.diagnostics_requested = args.diagnostics or args.pointer_trace
     except Exception as exc:
         QMessageBox.critical(None, "MouseShare", tr('启动失败：{p0}。请检查本机配置文件。', p0=type(exc).__name__))
         return 1
@@ -1078,6 +1127,8 @@ def main():
                 from .context_menu import parse_request
                 destination = parse_request(bytes(data))
                 if isinstance(destination, dict):
+                    if destination.get('pointer') and not window.demo and trace.path is None:
+                        trace.enable(window.settings.directory)
                     window.diagnostics_requested = destination['diagnostics']
                     window.save_diagnostics()
                 elif destination and window.file_clipboard:

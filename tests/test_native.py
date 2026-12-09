@@ -172,6 +172,69 @@ def test_mac_capture_forwards_delta_and_keeps_the_handoff_edge(monkeypatch):
     assert association == [False, True]
 
 
+@pytest.mark.skipif(sys.platform != 'darwin', reason='Quartz event tap')
+def test_mac_receiver_keyboard_passes_through_and_panic_still_releases(tmp_path, monkeypatch):
+    from test_engine import setup
+    from mouseshare.input.macos import Q, MacBackend
+
+    engine, _ = setup(tmp_path)
+    backend = engine.backend = MacBackend(engine.enqueue)
+    backend.running = True
+    monkeypatch.setattr(backend, 'move', lambda x, y: None)
+    engine.receive(dict(type='enter', edge='right', position=.5))
+    cursor_calls = []
+    for obj, name in [(backend, 'capture'), (backend, 'cursor_hidden'), (backend, 'move'),
+                      (backend._cursor_shield, 'set_enabled'), (Q, 'CGWarpMouseCursorPosition'),
+                      (Q, 'CGAssociateMouseAndMouseCursorPosition')]:
+        monkeypatch.setattr(obj, name, lambda *args, name=name: cursor_calls.append(name))
+
+    def press(code, kind, flags=0):
+        event = Q.CGEventCreateKeyboardEvent(None, code, kind != Q.kCGEventKeyUp)
+        Q.CGEventSetFlags(event, flags)
+        result = backend.callback(None, kind, event, None)
+        while engine.events:
+            engine.handle(engine.events.popleft())
+        return result is event
+
+    # A, repeat, key-up, then Command+Tab (an ordinary application switch).
+    for code, kind, flags in [
+        (0, Q.kCGEventKeyDown, 0), (0, Q.kCGEventKeyDown, 0), (0, Q.kCGEventKeyUp, 0),
+        (55, Q.kCGEventFlagsChanged, Q.kCGEventFlagMaskCommand),
+        (48, Q.kCGEventKeyDown, Q.kCGEventFlagMaskCommand),
+        (48, Q.kCGEventKeyUp, Q.kCGEventFlagMaskCommand), (55, Q.kCGEventFlagsChanged, 0),
+        (57, Q.kCGEventFlagsChanged, Q.kCGEventFlagMaskAlphaShift),
+    ]:
+        assert press(code, kind, flags)
+        assert engine.state == 'receiving'
+    assert not backend.keys and engine.session.messages == [dict(type='entered')]
+    assert cursor_calls == []
+    assert press(59, Q.kCGEventFlagsChanged, Q.kCGEventFlagMaskControl)
+    assert press(58, Q.kCGEventFlagsChanged, Q.kCGEventFlagMaskAlternate | Q.kCGEventFlagMaskControl)
+    assert engine.state == 'receiving'
+    assert not press(53, Q.kCGEventKeyDown)
+    assert engine.state == 'local' and engine.session.messages[-1] == dict(type='release')
+
+
+@pytest.mark.skipif(sys.platform != 'darwin', reason='Quartz scroll phases')
+def test_mac_receiver_ignores_scroll_momentum_but_wheel_reclaims(tmp_path, monkeypatch):
+    from test_engine import setup
+    from mouseshare.input.macos import Q, MacBackend
+
+    engine, _ = setup(tmp_path)
+    backend = engine.backend = MacBackend(engine.enqueue)
+    backend.running = True
+    monkeypatch.setattr(backend, 'move', lambda x, y: None)
+    engine.receive(dict(type='enter', edge='right', position=.5))
+    monkeypatch.setattr(Q, 'CGEventGetIntegerValueField', lambda event, field: event.get(field, 0))
+    monkeypatch.setattr(Q, 'CGEventGetDoubleValueField', lambda event, field: event.get(field, 0))
+    for phase, state in [(Q.kCGMomentumScrollPhaseBegin, 'receiving'), (0, 'local')]:
+        event = {Q.kCGScrollWheelEventMomentumPhase: phase, Q.kCGScrollWheelEventDeltaAxis1: 2}
+        assert backend.callback(None, Q.kCGEventScrollWheel, event, None) is event
+        while engine.events:
+            engine.handle(engine.events.popleft())
+        assert engine.state == state
+
+
 @pytest.mark.skipif(sys.platform != "darwin", reason="Quartz cursor ownership")
 @pytest.mark.parametrize("finish", ["return", "panic", "game", "pause", "disconnected", "timeout", "stop"])
 def test_mac_cursor_association_restored_on_all_ownership_exits(tmp_path, monkeypatch, finish):
@@ -390,6 +453,12 @@ def test_windows_builtin_keyboard_scan_and_missing_scan_fallback_preserve_repeat
     data = KeyHook(vkCode=0x41, scanCode=0x1e, flags=0x10, dwExtraInfo=0)
     backend.key_proc(0, 0x100, ctypes.addressof(data))
     assert len(events) == 6
+    # Num Lock has an extended flag but our HID table uses the base scan.
+    monkeypatch.setattr(U, 'MapVirtualKeyW', lambda vk, mode: 0x45)
+    for msg in (0x100, 0x101):
+        data = KeyHook(vkCode=0x90, scanCode=0, flags=1)
+        backend.key_proc(0, msg, ctypes.addressof(data))
+    assert events[6:] == [dict(type='key', key=83, down=down) for down in (True, False)]
 
 
 @pytest.mark.skipif(sys.platform != 'darwin', reason='Quartz repeat metadata')
@@ -464,3 +533,116 @@ def test_windows_shield_reuses_hidden_surfaces_and_rebuilds_for_display_changes(
     surface.set_enabled(False)
     assert not surface.panels and not surface.timer.isActive()
     app.processEvents()
+
+
+@pytest.mark.parametrize('ctrl', [224, 228])
+def test_captured_solo_ctrl_forwards_only_transitions(ctrl):
+    from mouseshare.input.base import BaseBackend
+
+    events = []
+    backend = BaseBackend(events.append)
+    backend.switch_shortcut_enabled = backend.sharing_shortcuts_enabled = True
+    backend.capture(True)
+    for down in (True, True, True, False, True, False):
+        assert backend.physical(dict(type='key', key=ctrl, down=down))
+    assert events == [dict(type='key', key=ctrl, down=down) for down in (True, False) * 2]
+    assert not backend.keys and backend.captured
+
+
+@pytest.mark.skipif(sys.platform != 'darwin', reason='Quartz modifier event flags')
+def test_mac_injected_ctrl_transitions_match_quartz_and_keep_sides(monkeypatch):
+    from mouseshare.input.macos import MacBackend, Q
+
+    backend = MacBackend(lambda e: True)
+    events = []
+    monkeypatch.setattr(backend, 'post', events.append)
+    ctrl = Q.kCGEventFlagMaskControl
+    left, right = 0x0001, 0x2000
+    for key in (224, 228):
+        backend.key(key, True)
+        backend.key(key, True)  # Held-key repeat, including from older senders.
+    backend.key(224, False)
+    backend.key(228, False)
+    backend.key(224, True)
+    backend.release_all()  # Disconnection while held.
+    backend.key(224, True)
+    backend.key(224, False)
+    assert [(Q.CGEventGetType(e), Q.CGEventGetIntegerValueField(e, Q.kCGKeyboardEventKeycode),
+             Q.CGEventGetFlags(e) & (ctrl | left | right)) for e in events] == [
+        (Q.kCGEventFlagsChanged, code, flags) for code, flags in [
+            (59, ctrl | left), (62, ctrl | left | right), (59, ctrl | right), (62, 0),
+            (59, ctrl | left), (59, 0), (59, ctrl | left), (59, 0)]]
+    assert not backend.injected_keys
+
+
+@pytest.mark.skipif(sys.platform != 'win32', reason='Win32 low-level keyboard hook')
+@pytest.mark.parametrize('vk, scan, extended, hid', [
+    (0xA2, 0x1D, 0, 224), (0xA3, 0x1D, 1, 228), (0x11, 0, 1, 228)])
+def test_windows_ctrl_callback_preserves_side_and_edge_counters(vk, scan, extended, hid):
+    from mouseshare.input.windows import KeyHook, WindowsBackend
+
+    events = []
+    backend = WindowsBackend(events.append)
+    backend.capture(True)
+    backend.switch_shortcut_enabled = backend.sharing_shortcuts_enabled = True
+    for msg in (0x100, 0x100, 0x101, 0x104, 0x105):
+        data = KeyHook(vkCode=vk, scanCode=scan, flags=extended | (0x80 if msg & 1 else 0))
+        assert backend.key_proc(0, msg, ctypes.addressof(data)) == 1
+    assert events == [dict(type='key', key=hid, down=down) for down in (True, False) * 2]
+    assert backend.captured and not backend.keys and backend.edge_pressure_moves == backend.captured_moves == 0
+
+
+@pytest.mark.skipif(sys.platform != 'darwin', reason='Quartz event sources')
+def test_mac_software_paste_bypasses_receiving_file_hotkey(monkeypatch):
+    from mouseshare.input.macos import MacBackend, Q
+    events = []
+    backend = MacBackend(events.append)
+    backend.native_file_paste_ready = True
+    backend.is_receiving = lambda: True
+    chord = [(55, Q.kCGEventFlagsChanged, Q.kCGEventFlagMaskCommand),
+             (9, Q.kCGEventKeyDown, Q.kCGEventFlagMaskCommand),
+             (9, Q.kCGEventKeyUp, Q.kCGEventFlagMaskCommand),
+             (55, Q.kCGEventFlagsChanged, 0)]
+    for code, kind, flags in chord:
+        event = Q.CGEventCreateKeyboardEvent(None, code, kind != Q.kCGEventKeyUp)
+        Q.CGEventSetFlags(event, flags)
+        assert backend.callback(None, kind, event, None) is event
+        assert Q.CGEventGetFlags(event) == flags
+        assert not backend.keys and not events
+
+
+@pytest.mark.skipif(sys.platform != 'darwin', reason='Quartz modifier sides')
+def test_mac_hardware_repeated_ctrl_flags_and_opposite_release(monkeypatch):
+    from mouseshare.input.macos import MacBackend, Q
+    backend = MacBackend(lambda event: True)
+    backend.is_receiving = lambda: True
+    monkeypatch.setattr(Q, 'CGEventGetIntegerValueField', lambda event, field: event.get(field, 0))
+    monkeypatch.setattr(Q, 'CGEventGetFlags', lambda event: event['flags'])
+    ctrl = Q.kCGEventFlagMaskControl
+    for code, flags, held in [(59, ctrl|1, {224}), (59, ctrl|1, {224}),
+                              (62, ctrl|1|0x2000, {224, 228}), (59, ctrl|0x2000, {228}), (62, 0, set())]:
+        event = {Q.kCGKeyboardEventKeycode: code, 'flags': flags}
+        assert backend.callback(None, Q.kCGEventFlagsChanged, event, None) is event
+        assert backend.keys == held
+
+
+@pytest.mark.skipif(sys.platform != 'darwin', reason='Quartz click location')
+def test_mac_click_uses_ordered_remote_target_before_windowserver_catches_up(tmp_path, monkeypatch):
+    from test_engine import setup
+    from mouseshare.input.macos import MacBackend, Q
+    engine, _ = setup(tmp_path)
+    backend = engine.backend = MacBackend(engine.enqueue)
+    backend.running = True
+    events = []
+    monkeypatch.setattr(backend, 'post', events.append)
+    # The fixture intentionally leaves WindowServer reporting (0, 500).
+    from AppKit import NSEvent
+    engine.receive(dict(type='enter', edge='right', position=.5))
+    engine.receive(dict(type='move', dx=10, dy=10))
+    for down in (True, False):
+        engine.receive(dict(type='button', button=1, down=down))
+    assert [Q.CGEventGetType(e) for e in events[-2:]] == [Q.kCGEventLeftMouseDown, Q.kCGEventLeftMouseUp]
+    from AppKit import NSScreen
+    for event in events[-2:]:
+        point = NSEvent.eventWithCGEvent_(event).locationInWindow()
+        assert (point.x, NSScreen.screens()[0].frame().size.height-point.y) == pytest.approx(engine.remote_position)

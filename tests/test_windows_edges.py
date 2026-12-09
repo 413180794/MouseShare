@@ -189,3 +189,361 @@ def test_tagged_raw_and_own_warps_never_trigger_handoff(tmp_path, monkeypatch):
     drain()
     assert engine.state == 'local' and engine.handoff_attempts == 0
     assert engine.health()['edge_pressure_moves'] == 0
+
+
+def test_windows_macro_forwarding_and_trigger_passthrough_hooks(tmp_path, monkeypatch):
+    from mouseshare.input.windows import KeyHook, MouseHook, U
+
+    engine, backend, hook, raw, drain, cursor, messages = source(tmp_path, monkeypatch)
+    monkeypatch.setattr(U, 'CallNextHookEx', lambda *args: 0)
+    monkeypatch.setattr(U, 'MapVirtualKeyW', lambda vk, mode: {0x12: 0x38, 0x51: 0x10}.get(vk, 0))
+
+    # Enter sending state on peer.
+    hook(*cursor)
+    raw(8, 0)
+    drain()
+    engine.receive(dict(type='entered'))
+    assert engine.state == 'sending' and backend.captured
+    messages.clear()
+
+    # Default off: third-party injected Alt+Q and left click are ignored (passed locally, not sent).
+    alt_inj = KeyHook(vkCode=0x12, scanCode=0, flags=0x10, dwExtraInfo=0)
+    click_inj = MouseHook(flags=1, dwExtraInfo=0)
+    assert backend.key_proc(0, 0x0104, ctypes.addressof(alt_inj)) == 0
+    assert backend.mouse_proc(0, 0x0201, ctypes.addressof(click_inj)) == 0
+    drain()
+    assert messages == []
+
+    # Enable macro compatibility + passthrough for X1 and F1.
+    backend.configure(forward_injected=True, passthrough_triggers=['X1', 'F1'])
+
+    # Physical triggers pass through to local macro software without being forwarded to peer.
+    x1_down = MouseHook(mouseData=1 << 16, flags=0, dwExtraInfo=0)
+    x1_up = MouseHook(mouseData=1 << 16, flags=0, dwExtraInfo=0)
+    f1_down = KeyHook(vkCode=0x70, scanCode=0x3B, flags=0, dwExtraInfo=0)
+    assert backend.mouse_proc(0, 0x020B, ctypes.addressof(x1_down)) == 0
+    assert backend.mouse_proc(0, 0x020C, ctypes.addressof(x1_up)) == 0
+    assert backend.key_proc(0, 0x0100, ctypes.addressof(f1_down)) == 0
+    drain()
+    assert messages == []
+
+    # Own MARKER-tagged injections are still ignored to prevent loops.
+    own_key = KeyHook(vkCode=0x51, scanCode=0x10, flags=0x10, dwExtraInfo=MARKER)
+    own_click = MouseHook(flags=1, dwExtraInfo=MARKER)
+    assert backend.key_proc(0, 0x0100, ctypes.addressof(own_key)) == 0
+    assert backend.mouse_proc(0, 0x0201, ctypes.addressof(own_click)) == 0
+    drain()
+    assert messages == []
+
+    # Third-party injected Alt+Q (with scanCode=0 VK fallback) + click are forwarded and swallowed.
+    q_inj = KeyHook(vkCode=0x51, scanCode=0, flags=0x10, dwExtraInfo=0)
+    assert backend.key_proc(0, 0x0104, ctypes.addressof(alt_inj)) == 1
+    assert backend.key_proc(0, 0x0104, ctypes.addressof(q_inj)) == 1
+    assert backend.key_proc(0, 0x0105, ctypes.addressof(q_inj)) == 1
+    assert backend.key_proc(0, 0x0101, ctypes.addressof(alt_inj)) == 1
+    assert backend.mouse_proc(0, 0x0201, ctypes.addressof(click_inj)) == 1
+    assert backend.mouse_proc(0, 0x0202, ctypes.addressof(click_inj)) == 1
+    assert backend.mouse_proc(0, 0x0200, ctypes.addressof(click_inj)) == 1
+    drain()
+    assert messages == [
+        dict(type='key', key=226, down=True),
+        dict(type='key', key=20, down=True),
+        dict(type='key', key=20, down=False),
+        dict(type='key', key=226, down=False),
+        dict(type='button', button=1, down=True),
+        dict(type='button', button=1, down=False),
+    ]
+
+    # Once returned to local, third-party injected input is ignored again.
+    engine.receive(dict(type='return', position=0.5))
+    messages.clear()
+    assert backend.key_proc(0, 0x0100, ctypes.addressof(q_inj)) == 0
+    assert backend.mouse_proc(0, 0x0201, ctypes.addressof(click_inj)) == 0
+    drain()
+    assert messages == []
+
+
+def test_windows_modifier_passthrough_ctrl_tab_pause_and_release(tmp_path, monkeypatch):
+    from mouseshare.input.windows import KeyHook, MouseHook, U
+
+    engine, backend, hook, raw, drain, cursor, messages = source(tmp_path, monkeypatch)
+    monkeypatch.setattr(U, 'CallNextHookEx', lambda *args: 0)
+    monkeypatch.setattr(
+        U, 'MapVirtualKeyW',
+        lambda vk, mode: {0x11: 0x1D, 0x12: 0x38, 0x09: 0x0F, 0x51: 0x10}.get(vk, 0),
+    )
+
+    hook(*cursor)
+    raw(8, 0)
+    drain()
+    engine.receive(dict(type='entered'))
+    assert engine.state == 'sending' and backend.captured
+    messages.clear()
+
+    backend.configure(forward_injected=True, passthrough_triggers=['右Alt', '右Ctrl', 'Pause', '右键'])
+
+    # Physical RAlt down/up (WM_SYSKEYDOWN / WM_KEYUP) passes completely to local macro software.
+    ralt_down = KeyHook(vkCode=0xA5, scanCode=0x38, flags=1, dwExtraInfo=0)
+    ralt_up = KeyHook(vkCode=0xA5, scanCode=0x38, flags=0x81, dwExtraInfo=0)
+    assert backend.key_proc(0, 0x0104, ctypes.addressof(ralt_down)) == 0
+    # Macro emits Alt+Q while RAlt is held.
+    lalt_inj = KeyHook(vkCode=0x12, scanCode=0, flags=0x10, dwExtraInfo=0)
+    q_inj = KeyHook(vkCode=0x51, scanCode=0, flags=0x10, dwExtraInfo=0)
+    assert backend.key_proc(0, 0x0104, ctypes.addressof(lalt_inj)) == 1
+    assert backend.key_proc(0, 0x0104, ctypes.addressof(q_inj)) == 1
+    assert backend.key_proc(0, 0x0105, ctypes.addressof(q_inj)) == 1
+    assert backend.key_proc(0, 0x0101, ctypes.addressof(lalt_inj)) == 1
+    assert backend.key_proc(0, 0x0101, ctypes.addressof(ralt_up)) == 0
+    drain()
+    assert messages == [
+        dict(type='key', key=226, down=True),
+        dict(type='key', key=20, down=True),
+        dict(type='key', key=20, down=False),
+        dict(type='key', key=226, down=False),
+    ]
+    assert not backend.keys and not backend.active_passthrough_keys
+
+    # Physical RCtrl down/up passes through; macro emits Ctrl+Tab completely to B.
+    messages.clear()
+    rctrl_down = KeyHook(vkCode=0xA3, scanCode=0x1D, flags=1, dwExtraInfo=0)
+    rctrl_up = KeyHook(vkCode=0xA3, scanCode=0x1D, flags=0x81, dwExtraInfo=0)
+    lctrl_inj = KeyHook(vkCode=0x11, scanCode=0, flags=0x10, dwExtraInfo=0)
+    tab_inj = KeyHook(vkCode=0x09, scanCode=0, flags=0x10, dwExtraInfo=0)
+    assert backend.key_proc(0, 0x0100, ctypes.addressof(rctrl_down)) == 0
+    assert backend.key_proc(0, 0x0100, ctypes.addressof(lctrl_inj)) == 1
+    assert backend.key_proc(0, 0x0100, ctypes.addressof(tab_inj)) == 1
+    assert backend.key_proc(0, 0x0101, ctypes.addressof(tab_inj)) == 1
+    assert backend.key_proc(0, 0x0101, ctypes.addressof(lctrl_inj)) == 1
+    assert backend.key_proc(0, 0x0101, ctypes.addressof(rctrl_up)) == 0
+    drain()
+    assert messages == [
+        dict(type='key', key=224, down=True),
+        dict(type='key', key=43, down=True),
+        dict(type='key', key=43, down=False),
+        dict(type='key', key=224, down=False),
+    ]
+    assert not backend.keys and not backend.active_passthrough_keys
+
+    # Physical Pause (vkCode=0x13, scanCode=0x45) passes through without colliding with NumLock (0xE045).
+    messages.clear()
+    pause_down = KeyHook(vkCode=0x13, scanCode=0x45, flags=0, dwExtraInfo=0)
+    pause_up = KeyHook(vkCode=0x13, scanCode=0x45, flags=0x80, dwExtraInfo=0)
+    numlock_down = KeyHook(vkCode=0x90, scanCode=0x45, flags=1, dwExtraInfo=0)
+    numlock_up = KeyHook(vkCode=0x90, scanCode=0x45, flags=0x81, dwExtraInfo=0)
+    assert backend.key_proc(0, 0x0100, ctypes.addressof(pause_down)) == 0
+    assert backend.key_proc(0, 0x0101, ctypes.addressof(pause_up)) == 0
+    assert backend.key_proc(0, 0x0100, ctypes.addressof(numlock_down)) == 1
+    assert backend.key_proc(0, 0x0101, ctypes.addressof(numlock_up)) == 1
+    drain()
+    assert messages == [dict(type='key', key=83, down=True), dict(type='key', key=83, down=False)]
+
+    # Right click passes through when configured, while left click still forwards to B.
+    messages.clear()
+    rbtn = MouseHook(flags=0, dwExtraInfo=0)
+    lbtn = MouseHook(flags=0, dwExtraInfo=0)
+    assert backend.mouse_proc(0, 0x0204, ctypes.addressof(rbtn)) == 0
+    assert backend.mouse_proc(0, 0x0205, ctypes.addressof(rbtn)) == 0
+    assert backend.mouse_proc(0, 0x0201, ctypes.addressof(lbtn)) == 1
+    assert backend.mouse_proc(0, 0x0202, ctypes.addressof(lbtn)) == 1
+    drain()
+    assert messages == [dict(type='button', button=1, down=True), dict(type='button', button=1, down=False)]
+
+    # Mid-macro panic releases B (sends 'release') and clears forwarded/passthrough state.
+    messages.clear()
+    assert backend.key_proc(0, 0x0104, ctypes.addressof(ralt_down)) == 0
+    assert backend.key_proc(0, 0x0104, ctypes.addressof(lalt_inj)) == 1
+    drain()
+    engine.handle_command(dict(action='panic'))
+    assert messages[-1] == dict(type='release')
+    assert not backend.forwarded_keys and not backend.active_passthrough_keys
+
+
+def test_windows_numlock_sync_numpad_digits_and_navigation_isolation(tmp_path, monkeypatch):
+    from mouseshare.input.keymap import HID_TO_WIN
+    from mouseshare.input.windows import Input, KeyHook, U, WindowsBackend
+
+    # Real Win32 layout check: non-extended 0x45 maps to VK_NUMLOCK (0x90), whereas 0xE045 maps to 0.
+    assert HID_TO_WIN[83] == 0x45
+    assert U.MapVirtualKeyW(HID_TO_WIN[83], 3) == 0x90
+    assert U.MapVirtualKeyW(0xE045, 3) == 0
+
+    # Simulate realistic Win32 SendInput + GetKeyState behavior on B.
+    b_locks = {0x90: False, 0x14: True, 0x91: False}
+    b_sent = []
+    b_outputs = []
+    b_events = []
+
+    numpad_scan_table = {
+        0x52: ('0', 'NumpadIns'), 0x4F: ('1', 'NumpadEnd'), 0x50: ('2', 'NumpadDown'),
+        0x51: ('3', 'NumpadPgDn'), 0x4B: ('4', 'NumpadLeft'), 0x4C: ('5', 'NumpadClear'),
+        0x4D: ('6', 'NumpadRight'), 0x47: ('7', 'NumpadHome'), 0x48: ('8', 'NumpadUp'),
+        0x49: ('9', 'NumpadPgUp'), 0x53: ('.', 'NumpadDel'),
+    }
+    ext_nav_table = {
+        0x52: 'Insert', 0x47: 'Home', 0x49: 'PageUp', 0x53: 'Delete', 0x4F: 'End',
+        0x51: 'PageDown', 0x4D: 'Right', 0x4B: 'Left', 0x50: 'Down', 0x48: 'Up',
+    }
+    operator_table = {
+        (0x35, True): '/', (0x37, False): '*', (0x4A, False): '-',
+        (0x4E, False): '+', (0x1C, True): 'NumEnter',
+    }
+
+    # Set up A first (so WindowsCursorShield is patched), then wire B directly to A.
+    engine_a, backend_a, hook_a, raw_a, drain_a, cursor_a, messages_a = source(tmp_path / 'a', monkeypatch)
+    a_locks = {'num': True, 'caps': False, 'scroll': False}
+    monkeypatch.setattr(backend_a, 'lock_states', lambda: dict(a_locks))
+
+    monkeypatch.setattr(U, 'CallNextHookEx', lambda *args: 0)
+    monkeypatch.setattr(U, 'GetKeyState', lambda vk: 1 if b_locks.get(vk, False) else 0)
+
+    engine_b = Engine(Settings(tmp_path / 'b'))
+    backend_b = engine_b.backend = WindowsBackend(lambda ev: b_events.append(ev) or engine_b.enqueue(ev))
+    backend_b.running = True
+    monkeypatch.setattr(backend_b, 'move', lambda x, y: None)
+    monkeypatch.setattr(backend_b, 'bounds', lambda: (0, 0, 1920, 1080))
+    monkeypatch.setattr(backend_b, 'monitors', lambda: [dict(id='b', x=0, y=0, w=1920, h=1080, primary=True)])
+    engine_b.peer_available = True
+
+    def fake_send_input(count, pointer, size):
+        assert count == 1 and size == ctypes.sizeof(Input)
+        inp = ctypes.cast(pointer, ctypes.POINTER(Input)).contents
+        assert inp.type == 1
+        ki = inp.ki
+        assert ki.wVk == 0 and ki.dwExtraInfo == MARKER
+        assert ki.dwFlags & 0x0008  # KEYEVENTF_SCANCODE
+        extended = bool(ki.dwFlags & 0x0001)
+        down = not bool(ki.dwFlags & 0x0002)
+        b_sent.append((ki.wScan, extended, down, ki.dwExtraInfo))
+
+        # Feed the injected event back through B's own LL hook: MARKER MUST prevent re-processing/loops.
+        hook_msg = 0x0100 if down else 0x0101
+        hook_flags = 0x10 | (1 if extended else 0) | (0 if down else 0x80)
+        hook_data = KeyHook(vkCode=0x90 if ki.wScan == 0x45 and not extended else 0,
+                            scanCode=ki.wScan, flags=hook_flags, dwExtraInfo=ki.dwExtraInfo)
+        assert backend_b.key_proc(0, hook_msg, ctypes.addressof(hook_data)) == 0
+
+        if down:
+            # Windows only toggles VK_NUMLOCK for non-extended 0x45 (0xE045 is dropped).
+            if ki.wScan == 0x45 and not extended:
+                b_locks[0x90] = not b_locks[0x90]
+            elif ki.wScan == 0x3A and not extended:
+                b_locks[0x14] = not b_locks[0x14]
+            elif ki.wScan == 0x46 and not extended:
+                b_locks[0x91] = not b_locks[0x91]
+            elif not extended and ki.wScan in numpad_scan_table:
+                digit, nav = numpad_scan_table[ki.wScan]
+                b_outputs.append(digit if b_locks[0x90] else nav)
+            elif extended and ki.wScan in ext_nav_table:
+                b_outputs.append(ext_nav_table[ki.wScan])
+            elif (ki.wScan, extended) in operator_table:
+                b_outputs.append(operator_table[(ki.wScan, extended)])
+        return 1
+
+    monkeypatch.setattr(U, 'SendInput', fake_send_input)
+
+    engine_a.session = SimpleNamespace(
+        peer_name='B', peer_features=[],
+        send=lambda msg: messages_a.append(msg) or engine_b.receive(msg) or True,
+    )
+    engine_b.session = SimpleNamespace(
+        peer_name='A', peer_features=[],
+        send=lambda msg: engine_a.receive(msg) or True,
+    )
+
+    # Configure buyer's passthrough triggers (Ins..PgDn) + macro forwarding to verify no numpad collision.
+    backend_a.configure(forward_injected=True, passthrough_triggers=['Ins', 'Home', 'PgUp', 'Del', 'End', 'PgDn'])
+
+    # Enter B: A has num=True, caps=False; B had num=False, caps=True -> B syncs both once with MARKER.
+    hook_a(*cursor_a)
+    raw_a(10, 0)
+    drain_a()
+    assert engine_a.state == 'sending' and engine_b.state == 'receiving'
+    assert b_locks == {0x90: True, 0x14: False, 0x91: False}
+    assert b_events == []  # B's LL hook ignored its own MARKER-tagged sync injections.
+    assert not backend_b.injected_keys
+    assert [(s, ext, down) for s, ext, down, _ in b_sent] == [
+        (0x45, False, True), (0x45, False, False),
+        (0x3A, False, True), (0x3A, False, False),
+    ]
+
+    # 1. Physical Numpad 0-9, '.', '/', '*', '-', '+', Enter on A (NumLock ON) -> B gets digits & symbols.
+    physical_numpad = [
+        (0x60, 0x52, 0), (0x61, 0x4F, 0), (0x62, 0x50, 0), (0x63, 0x51, 0), (0x64, 0x4B, 0),
+        (0x65, 0x4C, 0), (0x66, 0x4D, 0), (0x67, 0x47, 0), (0x68, 0x48, 0), (0x69, 0x49, 0),
+        (0x6E, 0x53, 0), (0x6F, 0x35, 1), (0x6A, 0x37, 0), (0x6D, 0x4A, 0), (0x6B, 0x4E, 0),
+        (0x0D, 0x1C, 1),
+    ]
+    for vk, sc, ext in physical_numpad:
+        down = KeyHook(vkCode=vk, scanCode=sc, flags=ext)
+        up = KeyHook(vkCode=vk, scanCode=sc, flags=ext | 0x80)
+        assert backend_a.key_proc(0, 0x0100, ctypes.addressof(down)) == 1
+        assert backend_a.key_proc(0, 0x0101, ctypes.addressof(up)) == 1
+    drain_a()
+    assert b_outputs == ['0', '1', '2', '3', '4', '5', '6', '7', '8', '9', '.', '/', '*', '-', '+', 'NumEnter']
+
+    # 2. Macro-injected VK_NUMPAD0..9 / VK_DECIMAL / operators with scanCode=0 (even with stray EXT flag)
+    #    STILL forward as numpad digits/operators and never collide with navigation keys.
+    b_outputs.clear()
+    for vk, ext in [(0x60, 0), (0x61, 1), (0x65, 0), (0x69, 1), (0x6E, 1), (0x6F, 0), (0x6A, 0), (0x6D, 0), (0x6B, 0)]:
+        down = KeyHook(vkCode=vk, scanCode=0, flags=0x10 | ext)
+        up = KeyHook(vkCode=vk, scanCode=0, flags=0x90 | ext)
+        assert backend_a.key_proc(0, 0x0100, ctypes.addressof(down)) == 1
+        assert backend_a.key_proc(0, 0x0101, ctypes.addressof(up)) == 1
+    drain_a()
+    assert b_outputs == ['0', '1', '5', '9', '.', '/', '*', '-', '+']
+
+    # 3. Dedicated navigation keys: physical Ins..PgDn pass through (buyer trigger), arrows forward to B,
+    #    and when passthrough is cleared all 10 dedicated nav keys forward cleanly regardless of NumLock.
+    b_outputs.clear()
+    for vk, sc in [(0x2D, 0x52), (0x24, 0x47), (0x21, 0x49), (0x2E, 0x53), (0x23, 0x4F), (0x22, 0x51)]:
+        assert backend_a.key_proc(0, 0x0100, ctypes.addressof(KeyHook(vkCode=vk, scanCode=sc, flags=1))) == 0
+        assert backend_a.key_proc(0, 0x0101, ctypes.addressof(KeyHook(vkCode=vk, scanCode=sc, flags=0x81))) == 0
+    drain_a()
+    assert b_outputs == []
+
+    backend_a.configure(forward_injected=True, passthrough_triggers=[])
+    for vk, sc in [
+        (0x2D, 0x52), (0x24, 0x47), (0x21, 0x49), (0x2E, 0x53), (0x23, 0x4F),
+        (0x22, 0x51), (0x27, 0x4D), (0x25, 0x4B), (0x28, 0x50), (0x26, 0x48),
+    ]:
+        assert backend_a.key_proc(0, 0x0100, ctypes.addressof(KeyHook(vkCode=vk, scanCode=sc, flags=1))) == 1
+        assert backend_a.key_proc(0, 0x0101, ctypes.addressof(KeyHook(vkCode=vk, scanCode=sc, flags=0x81))) == 1
+    drain_a()
+    assert b_outputs == ['Insert', 'Home', 'PageUp', 'Delete', 'End', 'PageDown', 'Right', 'Left', 'Down', 'Up']
+
+    # Macro-injected nav keys with scanCode=0 and no EXT flag still map to dedicated nav, not numpad digits.
+    b_outputs.clear()
+    for vk in (0x24, 0x25, 0x2D):
+        assert backend_a.key_proc(0, 0x0100, ctypes.addressof(KeyHook(vkCode=vk, scanCode=0, flags=0x10))) == 1
+        assert backend_a.key_proc(0, 0x0101, ctypes.addressof(KeyHook(vkCode=vk, scanCode=0, flags=0x90))) == 1
+    drain_a()
+    assert b_outputs == ['Home', 'Left', 'Insert']
+
+    # 4. Press physical NumLock on A while controlling B -> B toggles NumLock OFF (via non-extended 0x45).
+    b_outputs.clear()
+    assert backend_a.key_proc(0, 0x0100, ctypes.addressof(KeyHook(vkCode=0x90, scanCode=0x45, flags=1))) == 1
+    assert backend_a.key_proc(0, 0x0101, ctypes.addressof(KeyHook(vkCode=0x90, scanCode=0x45, flags=0x81))) == 1
+    drain_a()
+    assert b_locks[0x90] is False
+    assert a_locks['num'] is True  # A's local NumLock stays untouched while captured.
+
+    # With B's NumLock OFF, physical numpad digits (vk=VK_INSERT..VK_DELETE, scan!=0, ext=0) map to numpad nav,
+    # while operators & dedicated nav keys still work normally.
+    for vk, sc, ext in [(0x2D, 0x52, 0), (0x23, 0x4F, 0), (0x0C, 0x4C, 0), (0x2E, 0x53, 0), (0x6B, 0x4E, 0), (0x24, 0x47, 1)]:
+        assert backend_a.key_proc(0, 0x0100, ctypes.addressof(KeyHook(vkCode=vk, scanCode=sc, flags=ext))) == 1
+        assert backend_a.key_proc(0, 0x0101, ctypes.addressof(KeyHook(vkCode=vk, scanCode=sc, flags=ext | 0x80))) == 1
+    drain_a()
+    assert b_outputs == ['NumpadIns', 'NumpadEnd', 'NumpadClear', 'NumpadDel', '+', 'Home']
+
+    # 5. Return to A: A's lock states remain untouched, and re-entering B syncs B back to A's NumLock=True.
+    engine_b.send(dict(type='return', position=0.5))
+    assert engine_a.state == 'local' and engine_b.state == 'local'
+    assert a_locks == {'num': True, 'caps': False, 'scroll': False}
+    b_sent.clear()
+    cursor_a[:] = [1919, 500]
+    hook_a(*cursor_a)
+    raw_a(10, 0)
+    drain_a()
+    assert b_locks[0x90] is True
+    assert [(s, ext, down) for s, ext, down, _ in b_sent] == [(0x45, False, True), (0x45, False, False)]
+

@@ -11,6 +11,7 @@ MULTICAST_GROUP = "239.255.77.77"
 MAX_FRAME = 16384
 SIDES = {"left", "right", "top", "bottom"}
 OPPOSITE = {"left": "right", "right": "left", "top": "bottom", "bottom": "top"}
+LOCK_NAMES = frozenset({"num", "caps", "scroll"})
 
 
 class ProtocolError(ValueError):
@@ -67,6 +68,15 @@ def valid_input(message):
     if 'flow' in message and not token('flow'):
         return False
     kind = message.get("type")
+    if 'input_revision' in message and (kind not in {'move', 'return', 'route'}
+            or type(message['input_revision']) is not int or not 0 <= message['input_revision'] < 2**53):
+        return False
+    if 'locks' in message:
+        locks = message['locks']
+        if (kind != 'enter' or not isinstance(locks, dict)
+                or not locks or not set(locks).issubset(LOCK_NAMES)
+                or not all(type(value) is bool for value in locks.values())):
+            return False
     if kind == 'screen':
         from .displays import validate_screen
         return bool(validate_screen(message.get('screen')))

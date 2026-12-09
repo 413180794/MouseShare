@@ -125,7 +125,8 @@ def test_shared_hotkey_does_not_drop_capture_and_paste_shortcut_uses_platform_mo
     assert not backend.injected_keys and backend.captured
 
 
-def test_three_computer_paste_uses_latest_offer_even_when_controller_is_an_older_source(hub):
+def test_three_computer_paste_uses_latest_offer_even_when_controller_is_an_older_source(hub, monkeypatch):
+    monkeypatch.setattr('mouseshare.file_clipboard.time.monotonic', lambda: 10.0)
     control, peer, calls, messages, sequence, *_ = hub
     offer(hub)
     newer = SimpleNamespace(peer_id='c'*64, connected=True, peer_name='Third computer',
@@ -137,6 +138,8 @@ def test_three_computer_paste_uses_latest_offer_even_when_controller_is_an_older
     control.action('paste')
     request = next(m for m in reversed(messages) if m['type'] == 'file_request')
     assert request['offer'] == 'c'*32
+    offer(hub)  # The original peer can become the newest again in the same clock tick.
+    assert control.choose_offer()['id'] == 'a'*32
 
 
 def test_prefetch_populates_real_file_clipboard_without_synthetic_paste(hub, tmp_path):

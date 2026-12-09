@@ -28,8 +28,17 @@ def test_bad_frames(raw):
     {"type": "move", "dx": float("nan"), "dy": 0}, {"type": "move", "dx": 10000, "dy": 0},
     {"type": "enter", "edge": "north", "position": 0.5},
     {"type": "enter", "edge": "left", "position": -0.5},
+    {"type": "enter", "edge": "left", "position": 0.5, "locks": {}},
+    {"type": "enter", "edge": "left", "position": 0.5, "locks": {"num": 1}},
+    {"type": "enter", "edge": "left", "position": 0.5, "locks": {"fn": True}},
+    {"type": "enter", "edge": "left", "position": 0.5, "locks": True},
+    {"type": "return", "locks": {"num": True}},
+    {"type": "key", "key": 89, "down": True, "locks": {"num": True}},
     {"type": "return", "position": float("nan")},
     {"type": "return", "position": -0.1}, {"type": "return", "position": 1.1},
+    {"type": "return", "input_revision": True}, {"type": "return", "input_revision": -1},
+    {"type": "move", "dx": 1, "dy": 0, "input_revision": 2**53},
+    {"type": "key", "key": 224, "down": True, "input_revision": 1},
     {"type": "button", "button": 8, "down": True}, {"type": "execute", "command": "anything"},
 ])
 def test_input_validation(message):
@@ -39,4 +48,14 @@ def test_input_validation(message):
 def test_return_position_is_optional_for_older_peers():
     assert valid_input({"type": "return"})
     assert valid_input({"type": "return", "position": 0.8})
+
+
+def test_enter_locks_field_is_optional_and_validated():
+    assert valid_input({"type": "enter", "edge": "right", "position": 0.5})
+    assert valid_input({"type": "enter", "edge": "right", "position": 0.5, "locks": {"num": True}})
+    assert valid_input({
+        "type": "enter", "edge": "right", "position": 0.5,
+        "locks": {"num": True, "caps": False, "scroll": False},
+    })
+
 

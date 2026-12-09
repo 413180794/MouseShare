@@ -86,6 +86,17 @@ QPushButton#link:checked { color: @INK_2@; }
 QPushButton#game { padding: 9px 16px; font-weight: 600; }
 QPushButton#game:checked { background: @WARN_SOFT@; border-color: @WARN_LINE@; color: @WARN_INK@; }
 QPushButton#game:checked:hover { background: #fbe8c8; }
+QPushButton#triggerMouseBtn { background: @SURFACE@; color: @INK@; border: 1px solid @LINE_STRONG@;
+    border-bottom: 2px solid #bcc7cc; border-radius: 7px; padding: 6px 12px; min-height: 16px;
+    font-size: 12px; font-weight: 500; }
+QPushButton#triggerMouseBtn:hover { background: #eef8f3; border-color: #6cbf97; }
+QPushButton#triggerMouseBtn:checked { background: #1f9d60; color: #ffffff; border-color: #136f42;
+    border-bottom: 2px solid #0f5b35; font-weight: 600; }
+QPushButton#triggerMouseBtn:checked:hover { background: #198952; border-color: #0f5b35; }
+QPushButton#triggerMouseBtn:disabled { color: #9ca8ad; background: #f7f9fa; border-color: #e2e7ea;
+    border-bottom: 2px solid #dce2e5; }
+QPushButton#triggerMouseBtn:checked:disabled { color: #ffffff; background: #93cfaf; border-color: #72b894;
+    border-bottom: 2px solid #72b894; }
 QLineEdit, QComboBox, QSpinBox, QDoubleSpinBox { background: #fbfcfc; color: @INK@;
     border: 1px solid @LINE_STRONG@; border-radius: 8px; padding: 8px 10px; min-height: 18px;
     selection-background-color: #bfe6dd; selection-color: @INK@; }
@@ -106,6 +117,11 @@ QScrollBar::handle:vertical { background: #c9d2d6; border-radius: 3px; min-heigh
 QScrollBar::handle:vertical:hover { background: #aebbc0; }
 QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0; }
 QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical { background: transparent; }
+QScrollBar:horizontal { background: transparent; height: 8px; margin: 1px 3px; }
+QScrollBar::handle:horizontal { background: #c9d2d6; border-radius: 3px; min-width: 28px; }
+QScrollBar::handle:horizontal:hover { background: #aebbc0; }
+QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal { width: 0; }
+QScrollBar::add-page:horizontal, QScrollBar::sub-page:horizontal { background: transparent; }
 QCheckBox { spacing: 12px; padding: 5px 0; }
 QCheckBox::indicator { width: 34px; height: 20px; }
 QProgressBar { border: 1px solid @LINE@; border-radius: 5px; background: @BG@;

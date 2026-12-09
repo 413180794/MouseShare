@@ -1,0 +1,391 @@
+"""Cross-platform tests for Windows third-party macro forwarding and trigger passthrough."""
+import os
+from types import SimpleNamespace
+
+os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
+
+from PySide6.QtCore import Qt
+from PySide6.QtTest import QTest
+from PySide6.QtWidgets import QApplication
+
+from mouseshare.app import MainWindow
+from mouseshare.config import Settings
+from mouseshare.engine import Engine
+from mouseshare.input.base import NullBackend
+from mouseshare.input.keymap import parse_passthrough_triggers, split_trigger_text
+from mouseshare.protocol import valid_input
+from mouseshare.security import Identity
+from mouseshare.trigger_picker import KEYBOARD_KEYS, MOUSE_BUTTON_IDS
+from mouseshare.ui import apply_theme
+
+
+def test_parse_passthrough_triggers_supports_aliases_separators_and_reports_invalid():
+    assert split_trigger_text('x1, 侧键2；F1，num0; ') == ['x1', '侧键2', 'F1', 'num0']
+    buttons, keys, canonical, invalid = parse_passthrough_triggers('x1, 侧键2；f1，Middle; ~; Num+; 未知键; X1')
+    assert buttons == frozenset({3, 4, 5})
+    assert keys == frozenset({53, 58, 87})
+    assert canonical == ['X1', 'X2', 'F1', 'Middle', 'Grave', 'NumAdd']
+    assert invalid == ['未知键']
+
+
+def test_parse_passthrough_triggers_modifiers_symbols_gmouse_aliases_and_buyer_set():
+    # Modifiers, system keys, G-Mouse abbreviations, and mouse right button
+    buttons, keys, canonical, invalid = parse_passthrough_triggers(
+        '右Alt; 右Ctrl; altgr; right-alt; right_ctrl; lalt; lctrl; lshift; rshift; lwin; rwin; '
+        'prtsc; pause; numlock; hm; pup; pdn; 右键; 中键; 侧键1; 侧键2'
+    )
+    assert invalid == []
+    assert buttons == frozenset({2, 3, 4, 5})
+    assert keys == frozenset({70, 72, 74, 75, 78, 83, 224, 225, 226, 227, 228, 229, 230, 231})
+    assert canonical == [
+        'RAlt', 'RCtrl', 'LAlt', 'LCtrl', 'LShift', 'RShift', 'LWin', 'RWin',
+        'PrintScreen', 'Pause', 'NumLock', 'Home', 'PageUp', 'PageDown',
+        'RightClick', 'Middle', 'X1', 'X2',
+    ]
+
+    # All symbol keys (including '-', 'num-', semicolon alias, and standalone ',' between semicolons)
+    _, sym_keys, sym_canonical, sym_invalid = parse_passthrough_triggers(
+        "-; =; [; ]; \\; semicolon; ,; .; /; '; `; num-"
+    )
+    assert sym_invalid == []
+    assert sym_keys == frozenset({45, 46, 47, 48, 49, 51, 52, 53, 54, 55, 56, 86})
+    assert sym_canonical == [
+        'Minus', 'Equal', 'LeftBracket', 'RightBracket', 'Backslash',
+        'Semicolon', 'Comma', 'Period', 'Slash', 'Quote', 'Grave', 'NumSub',
+    ]
+
+    # Left click is intentionally rejected as a passthrough trigger
+    left_buttons, _, _, left_invalid = parse_passthrough_triggers('左键; LeftClick; mouse1')
+    assert left_buttons == frozenset()
+    assert left_invalid == ['左键', 'LeftClick', 'mouse1']
+
+    # Buyer's exact trigger combination parses cleanly
+    buyer_buttons, buyer_keys, buyer_canonical, buyer_invalid = parse_passthrough_triggers(
+        '`; 1; 2; 3; 4; 5; Ins; Home; PgUp; Del; End; PgDn; 右Alt; 右Ctrl; 侧键1; 侧键2; 中键'
+    )
+    assert buyer_invalid == []
+    assert buyer_buttons == frozenset({3, 4, 5})
+    assert buyer_keys == frozenset({53, 30, 31, 32, 33, 34, 73, 74, 75, 76, 77, 78, 230, 228})
+    assert buyer_canonical == [
+        'Grave', '1', '2', '3', '4', '5', 'Insert', 'Home', 'PageUp',
+        'Delete', 'End', 'PageDown', 'RAlt', 'RCtrl', 'X1', 'X2', 'Middle',
+    ]
+
+    # Every key/button drawn in the visual picker maps cleanly to a valid HID key or mouse button
+    picker_tokens = [cap.canonical for cap in KEYBOARD_KEYS] + list(MOUSE_BUTTON_IDS)
+    all_buttons, all_keys, all_canonical, all_invalid = parse_passthrough_triggers(picker_tokens)
+    assert all_invalid == []
+    assert len(KEYBOARD_KEYS) == 104
+    assert all_buttons == frozenset({2, 3, 4, 5})
+    assert len(all_keys) == 104
+    assert all(4 <= code <= 231 for code in all_keys)
+    assert len(all_canonical) == 108
+
+
+def test_backend_passthrough_and_injected_accounting_stay_isolated_from_physical_keys():
+    emitted = []
+    backend = NullBackend(lambda event: emitted.append(event) or True)
+    backend.configure(forward_injected=True, passthrough_triggers=['X1', 'F12'])
+
+    # Disabled while not captured: neither passthrough nor injected forwarding activates.
+    assert not backend.should_passthrough(dict(type='button', button=4, down=True))
+    assert not backend.should_passthrough(dict(type='key', key=69, down=True))
+    assert not backend.forwarded_injected(dict(type='key', key=20, down=True))
+    assert emitted == []
+
+    backend.capture(True)
+    assert backend.should_passthrough(dict(type='button', button=4, down=True))
+    assert not backend.should_passthrough(dict(type='button', button=1, down=True))
+    assert backend.should_passthrough(dict(type='key', key=69, down=True))
+
+    # Built-in emergency shortcuts (Ctrl+Alt+F12 / Ctrl+Alt+Esc) are never bypassed.
+    backend.keys.update({224, 226})
+    assert not backend.should_passthrough(dict(type='key', key=69, down=True))
+    backend.keys.clear()
+
+    # Forwarded injected Alt+Q + click does not pollute physical keys/buttons or trigger shortcuts.
+    sequence = [
+        dict(type='key', key=226, down=True),
+        dict(type='key', key=226, down=True),  # duplicate modifier down skipped
+        dict(type='key', key=20, down=True),
+        dict(type='key', key=20, down=False),
+        dict(type='key', key=226, down=False),
+        dict(type='button', button=1, down=True),
+        dict(type='button', button=1, down=False),
+    ]
+    for event in sequence:
+        assert backend.forwarded_injected(event)
+    assert not backend.keys and not backend.buttons
+    assert not backend.forwarded_keys and not backend.forwarded_buttons
+    assert [e['type'] for e in emitted] == ['key', 'key', 'key', 'key', 'button', 'button']
+    assert all(e.get('_injected') is True for e in emitted)
+
+    # Interrupted macro leaves forwarded_keys populated until capture(False) clears it.
+    assert backend.forwarded_injected(dict(type='key', key=226, down=True))
+    assert backend.forwarded_keys == {226}
+    assert not backend.keys
+    backend.capture(False)
+    assert not backend.forwarded_keys and not backend.forwarded_buttons
+
+
+def test_engine_forwards_injected_only_while_sending_and_strips_internal_marker(tmp_path):
+    settings = Settings(tmp_path)
+    settings.set(forward_injected=True, passthrough_triggers=['X1', 'F1'])
+    now = [100.0]
+    engine = Engine(settings, clock=lambda: now[0])
+    backend = NullBackend(engine.enqueue)
+    backend.running = True
+    engine.backend = backend
+    sent = []
+    engine.session = SimpleNamespace(peer_name='Peer', peer_features=[],
+                                     send=lambda msg: sent.append(msg) or True)
+    engine.peer_available = True
+    engine.sync_backend_settings()
+    assert backend.forward_injected is True
+    assert backend.passthrough_buttons == frozenset({4})
+    assert backend.passthrough_keys == frozenset({58})
+
+    # In local/receiving states, injected events are strictly ignored (never reclaim or cross).
+    engine.physical(dict(type='key', key=20, down=True, _injected=True))
+    assert engine.state == 'local' and not sent
+    engine.receive(dict(type='enter', edge='left', position=0.5))
+    assert engine.state == 'receiving'
+    engine.physical(dict(type='key', key=20, down=True, _injected=True))
+    engine.physical(dict(type='button', button=1, down=True, _injected=True))
+    assert engine.state == 'receiving'
+    engine.release(False)
+    engine.peer_available = True
+
+    # In pending -> sending states, injected macro sequence is buffered and forwarded cleanly.
+    engine.physical(dict(type='move', x=1919, y=500, dx=10, dy=0))
+    assert engine.state == 'pending' and backend.captured
+    engine.physical(dict(type='key', key=226, down=True, _injected=True))
+    engine.receive(dict(type='entered'))
+    assert engine.state == 'sending'
+    engine.physical(dict(type='key', key=20, down=True, _injected=True))
+    engine.physical(dict(type='key', key=20, down=False, _injected=True))
+    engine.physical(dict(type='key', key=226, down=False, _injected=True))
+    forwarded = [m for m in sent if m['type'] == 'key']
+    assert forwarded == [
+        dict(type='key', key=226, down=True),
+        dict(type='key', key=20, down=True),
+        dict(type='key', key=20, down=False),
+        dict(type='key', key=226, down=False),
+    ]
+    assert all(valid_input(m) for m in forwarded)
+
+    # Updating settings + changed command immediately re-syncs backend config.
+    settings.set(forward_injected=False, passthrough_triggers=[])
+    engine.handle_command(dict(action='changed'))
+    assert backend.forward_injected is False and not backend.passthrough_buttons and not backend.passthrough_keys
+
+
+def test_settings_ui_validates_and_persists_macro_forwarding_options(tmp_path):
+    app = QApplication.instance() or QApplication([])
+    apply_theme(app)
+    settings = Settings(tmp_path)
+    settings.set(language='zh_CN')
+    window = MainWindow(settings, Identity(tmp_path), demo=True)
+    try:
+        window.stack.setCurrentIndex(1)
+        window.forward_injected.setChecked(True)
+        window.passthrough_triggers.setText('x1, 侧键2；f1')
+        window.save_settings()
+        saved = Settings(tmp_path)
+        assert saved.get('forward_injected') is True
+        assert saved.get('passthrough_triggers') == ['X1', 'X2', 'F1']
+        assert window.passthrough_triggers.text() == 'X1; X2; F1'
+        assert window.backend.forward_injected is True
+        assert window.backend.passthrough_buttons == frozenset({4, 5})
+        assert window.backend.passthrough_keys == frozenset({58})
+
+        # Invalid trigger name is rejected with visible warning without clobbering saved values.
+        window.passthrough_triggers.setText('X1; BadKey99')
+        window.save_settings()
+        assert all('BadKey99' in label.text() for label in window.saved_labels)
+        assert Settings(tmp_path).get('passthrough_triggers') == ['X1', 'X2', 'F1']
+    finally:
+        window.shutdown()
+        window.close()
+        app.processEvents()
+
+
+def test_modifier_passthrough_forwards_macro_combos_and_releases_all_on_return(tmp_path):
+    now = [100.0]
+    settings_a = Settings(tmp_path / 'a')
+    settings_b = Settings(tmp_path / 'b')
+    settings_a.set(forward_injected=True, passthrough_triggers=['右Alt', '右Ctrl', 'RightClick'])
+
+    engine_a = Engine(settings_a, clock=lambda: now[0])
+    engine_b = Engine(settings_b, clock=lambda: now[0])
+    backend_a = NullBackend(engine_a.enqueue)
+    backend_b = NullBackend(engine_b.enqueue)
+    backend_a.running = backend_b.running = True
+    engine_a.backend, engine_b.backend = backend_a, backend_b
+    engine_a.sync_backend_settings()
+
+    b_received = []
+    engine_a.session = SimpleNamespace(
+        peer_name='B', peer_features=[],
+        send=lambda msg: b_received.append(msg) or engine_b.receive(msg) or True,
+    )
+    engine_b.session = SimpleNamespace(
+        peer_name='A', peer_features=[],
+        send=lambda msg: engine_a.receive(msg) or True,
+    )
+    engine_a.peer_available = engine_b.peer_available = True
+
+    def drain_a():
+        while engine_a.events:
+            engine_a.handle(engine_a.events.popleft())
+
+    # Move A to B and enter sending/receiving
+    engine_a.physical(dict(type='move', x=1919, y=500, dx=10, dy=0))
+    assert engine_a.state == 'sending' and engine_b.state == 'receiving'
+    assert backend_a.captured
+    b_received.clear()
+
+    # 1. Press & hold physical RAlt (230): passes completely to local macro software, never reaches B.
+    assert backend_a.passthrough(dict(type='key', key=230, down=True))
+    assert backend_a.passthrough(dict(type='key', key=230, down=True))  # repeat stays passthrough
+    assert backend_a.active_passthrough_keys == {230}
+    assert not backend_a.keys and not backend_b.injected_keys
+
+    # Macro software emits Alt+Q -> forwarded completely to B.
+    for ev in (
+        dict(type='key', key=226, down=True),
+        dict(type='key', key=20, down=True),
+        dict(type='key', key=20, down=False),
+        dict(type='key', key=226, down=False),
+    ):
+        assert backend_a.forwarded_injected(ev)
+    drain_a()
+    assert [m for m in b_received if m['type'] == 'key'] == [
+        dict(type='key', key=226, down=True),
+        dict(type='key', key=20, down=True),
+        dict(type='key', key=20, down=False),
+        dict(type='key', key=226, down=False),
+    ]
+    assert not backend_b.injected_keys
+
+    # Release physical RAlt (230): passes through to local macro software, B still has zero Alt state.
+    assert backend_a.passthrough(dict(type='key', key=230, down=False))
+    assert not backend_a.active_passthrough_keys and not backend_a.keys
+    assert not backend_b.injected_keys
+
+    # 2. Press physical RCtrl (228), macro emits Ctrl+Tab, and even if Ctrl+Alt are held physically
+    #    before RCtrl is released, RCtrl up MUST still pass through to local OS instead of sticking.
+    b_received.clear()
+    assert backend_a.passthrough(dict(type='key', key=228, down=True))
+    for ev in (
+        dict(type='key', key=224, down=True),
+        dict(type='key', key=43, down=True),
+        dict(type='key', key=43, down=False),
+        dict(type='key', key=224, down=False),
+    ):
+        assert backend_a.forwarded_injected(ev)
+    drain_a()
+    assert [m for m in b_received if m['type'] == 'key'] == [
+        dict(type='key', key=224, down=True),
+        dict(type='key', key=43, down=True),
+        dict(type='key', key=43, down=False),
+        dict(type='key', key=224, down=False),
+    ]
+    backend_a.keys.update({224, 226})
+    assert backend_a.passthrough(dict(type='key', key=228, down=False))
+    assert not backend_a.active_passthrough_keys
+    backend_a.keys.clear()
+
+    # 3. Macro holds Alt + Ctrl + LeftClick on B when user switches back to local -> B releases all!
+    assert backend_a.passthrough(dict(type='key', key=230, down=True))
+    assert backend_a.forwarded_injected(dict(type='key', key=226, down=True))
+    assert backend_a.forwarded_injected(dict(type='key', key=224, down=True))
+    assert backend_a.forwarded_injected(dict(type='button', button=1, down=True))
+    drain_a()
+    assert backend_b.injected_keys == {224, 226}
+    assert backend_b.injected_buttons == {1}
+
+    engine_a.handle_command(dict(action='panic'))
+    assert engine_a.state == 'local' and engine_b.state == 'local'
+    assert not backend_a.captured
+    assert not backend_a.forwarded_keys and not backend_a.forwarded_buttons
+    assert not backend_a.active_passthrough_keys and not backend_a.active_passthrough_buttons
+    assert not backend_b.injected_keys and not backend_b.injected_buttons
+
+    # 4. Modifier pressed BEFORE capture (already in backend.keys) must NOT be hijacked by passthrough on release.
+    backend_a.keys.add(230)
+    backend_a.capture(True)
+    assert not backend_a.passthrough(dict(type='key', key=230, down=False))
+    backend_a.physical(dict(type='key', key=230, down=False))
+    assert 230 not in backend_a.keys
+
+
+def test_trigger_picker_click_sync_old_config_collapsible_and_narrow_layout(tmp_path):
+    app = QApplication.instance() or QApplication([])
+    apply_theme(app)
+    # Seed old config with mixed aliases to verify backward-compatible loading into green keys.
+    settings = Settings(tmp_path)
+    settings.set(language='zh_CN', forward_injected=True, passthrough_triggers=['X1', '右Alt', 'hm'])
+    window = MainWindow(settings, Identity(tmp_path), demo=True)
+    try:
+        picker = window.trigger_picker
+        picker.set_controls_enabled(True)
+        window.stack.setCurrentIndex(1)
+        window.resize(1060, 820)
+        window.show()
+        app.processEvents()
+
+        # Loaded old config lights up green keys & mouse button and updates summary.
+        assert picker.triggers() == ['X1', 'RAlt', 'Home']
+        assert picker.mouse_buttons['X1'].isChecked()
+        assert 'LeftClick' not in picker.mouse_buttons
+        assert '侧键1' in picker.selected_label.text()
+        assert '右Alt' in picker.selected_label.text()
+        assert 'Home' in picker.selected_label.text()
+        assert not picker.manual_box.isVisible()
+
+        # Click keyboard key RCtrl and Grave directly on the canvas to select, then click again to deselect.
+        rctrl_rect = picker.keyboard.key_rect('RCtrl')
+        assert rctrl_rect is not None
+        QTest.mouseClick(picker.keyboard, Qt.MouseButton.LeftButton, pos=rctrl_rect.center().toPoint())
+        assert 'RCtrl' in picker.triggers()
+        assert 'RCtrl' in window.passthrough_triggers.text()
+        QTest.mouseClick(picker.keyboard, Qt.MouseButton.LeftButton, pos=rctrl_rect.center().toPoint())
+        assert 'RCtrl' not in picker.triggers()
+
+        # Click keyboard + mouse buttons (including RightClick & Middle) and save.
+        for key in ('Grave', 'RCtrl'):
+            rect = picker.keyboard.key_rect(key)
+            assert rect is not None
+            QTest.mouseClick(picker.keyboard, Qt.MouseButton.LeftButton, pos=rect.center().toPoint())
+        picker.mouse_buttons['RightClick'].click()
+        picker.mouse_buttons['Middle'].click()
+        assert picker.triggers() == ['X1', 'RAlt', 'Home', 'Grave', 'RCtrl', 'RightClick', 'Middle']
+        window.save_settings()
+        assert Settings(tmp_path).get('passthrough_triggers') == [
+            'X1', 'RAlt', 'Home', 'Grave', 'RCtrl', 'RightClick', 'Middle',
+        ]
+
+        # Expand collapsible manual fallback and verify two-way sync.
+        picker.manual_toggle.click()
+        app.processEvents()
+        assert picker.manual_box.isVisible()
+        window.passthrough_triggers.setText('`; 1; 右Ctrl; 侧键2')
+        assert picker.triggers() == ['Grave', '1', 'RCtrl', 'X2']
+        assert picker.mouse_buttons['X2'].isChecked()
+        assert not picker.mouse_buttons['X1'].isChecked()
+
+        # Switch language to English and verify live retranslation without Chinese characters.
+        window.language_choice.setCurrentIndex(window.language_choice.findData('en'))
+        app.processEvents()
+        assert picker.selected_label.text().startswith('Selected (4):')
+        assert 'Advanced: manual input' in picker.manual_toggle.text()
+
+        # Narrow container keeps keyboard at readable minimum width (scrolls instead of crushing keys).
+        picker.setFixedWidth(480)
+        app.processEvents()
+        assert picker.keyboard.width() >= picker.keyboard.minimumWidth()
+    finally:
+        window.shutdown()
+        window.close()
+        app.processEvents()

@@ -32,7 +32,7 @@
 - [ ] Mac 正在控制 Windows 时，分别验证原路返回、Ctrl+Alt+Esc、游戏模式、暂停、断线、握手超时、监听被禁用及退出，Mac 实体鼠标立即恢复。冻结调用失败应中止切换，禁止带着源端仍可移动的状态继续共享。
 - [ ] 四个方向在目标不同高度／横向位置返回，源端恢复至对应边缘和比例位置；断线、紧急收回和切换超时时回到原交接位置。
 - [ ] 源端本地应用不会同时收到转发中的点击或按键。
-- [ ] 从目标原路返回，源端键鼠恢复；目标本机实体输入会收回控制。
+- [ ] 从目标原路返回，源端键鼠恢复；目标本机移动鼠标可收回控制。Mac 接收端使用本机键盘时可继续使用远端鼠标。
 
 ## 游戏和故障
 
@@ -335,3 +335,106 @@ Mac／Windows 均已从上述同一提交的 CI 产物原位更新至 v0.7.5。M
 同一源码的[重新构建](https://github.com/413180794/MouseShare/actions/runs/39281086576) 也已生成全部五平台产物，但状态仍显示 queued。[发布工作流](https://github.com/413180794/MouseShare/actions/runs/39281495512) 在校验原始构建的 status/conclusion 时退出（AssertionError），尚未执行公开发布。已保留原有门控，候选资产仅存放在草稿；README 中英文均明确区分公开 v0.7.4 与开发／已安装的候选 v0.7.5。后续发布须重新通过成功 CI 状态、精确源码和逐项摘要核对，实体碰边结果另外记录。
 
 原始构建的 8 个安装包与 SHA256SUMS.txt 共 9 项已上传至 v0.7.5 草稿，并逐项与本地 CI 原文件及服务端 SHA-256 比对一致；目标提交仍为上述二进制源码，draft=True。草稿保持未公开，未修改既有公开 v0.7.4 资产。已安装 Windows Setup 的摘要与草稿对应文件一致，Mac 安装来源为同一原 CI DMG。
+
+<a id="mac-receiver-keyboard"></a>
+
+## v0.7.6 本地候选 · 苹果键盘打字时保持 Windows 鼠标控制
+
+用户复现为 Windows 鼠标进入 Mac 后，按苹果键盘，指针立刻回到 Windows。原版 Quartz 回调会把普通键、重复按下及修饰键变化交给 BaseBackend.physical，再交给 Engine.physical。接收状态对每个本地事件调用 release(True)，Windows 收到 release 后解除捕获并把指针移回交接边。旧测试 test_receiver_return_edge_and_local_takeover 还要求接收端按字母立即回切。该策略在[初始实现](https://github.com/413180794/MouseShare/commit/fb1c9ad081dadff3399b18b1cc1c6d2e438959ad)中已经存在。
+
+- Mac 接收时，普通键和修饰键继续在本机生效。显式收回、切换控制及游戏快捷键仍由原生后端处理。Windows 和 Linux 接收端仍可按本地键接管，多机链路中的待命设备仍可主动接管。
+- 零位移、零滚动、单独的松开事件和 Mac 的惯性滚动尾段曾触发同一条释放路径。实际移动本地指针、按下鼠标按钮或主动滚动仍可接管。一次接管移动只结束当前控制，下一次向外移动即可从相接边缘发起新交接。
+- [10 月 19 日即时跨屏改动](https://github.com/413180794/MouseShare/commit/8eed3ac397d1d9fa17d3037288e30d2d6754ed25)让旧接管移动能继续落入本地边缘判定。[返回坐标基线修复](https://github.com/413180794/MouseShare/commit/3496580d2745615122b3debff076431df1dc9ba2)处理的是 Windows 碰边漏触发。候选保留向外方向、世代过滤和即时返回，并在远端鼠标碰边时检查接收端本地按住的键。
+- 普通应用焦点变化没有直接释放控制的入口。Mac 的 focus_token 用于粘贴目标核对。Windows 前台进程命中游戏名单或已启用的全屏检测时，仍会按设计收回。锁屏、监视器布局变化、活动连接断开及 Quartz 监听中断也有主动释放路径。
+- 另一个独立原因出现在同一设备有多条连接时。旧 Engine.handle 按设备 ID 处理断开通知，未参与共享的连接关闭也能结束活动控制。候选按具体连接对象核对参与者，真正参与本次共享的连接断开时继续清理输入。
+
+回归入口为 tests/test_native.py（Quartz 回调与惯性滚动）、tests/test_engine.py（接收、待命、接管边缘、焦点和连接身份）及 tests/test_end_to_end.py（同一真实回环 TLS 控制流中的本地修饰键、远端鼠标及主动返回）。TLS 测试的输入设备由测试后端提供。
+
+### Windows 与 Mac 复测
+
+1. Apple Silicon Mac 从菜单栏完全退出旧版。打开候选 DMG，将 MouseShare.app 拖入「应用程序」并替换，启动后核对版本 0.7.6。在「系统权限」检查辅助功能和输入监控，按系统提示重新打开。保留设置和配对目录。
+2. 只复测苹果键盘时，Windows 源端可继续运行已配对的 0.7.5。要复测 Windows 端的连接修复，在 Windows 10/11 x64 上完全退出旧版，解压同一提交的源码 ZIP，在含 pyproject.toml 的目录打开 PowerShell。安装 Python 3.13 x64 后运行以下命令，即可用候选源码启动。普通用户运行应用。
+
+   ```powershell
+   py -3.13 -m venv .venv
+   .\.venv\Scripts\python.exe -m pip install .
+   .\.venv\Scripts\python.exe -m mouseshare --diagnostics
+   ```
+
+   要做成 Windows 安装包，先安装 Inno Setup 6，再在同一目录运行以下命令。退出源码实例后运行生成的 dist\MouseShare-0.7.6-Windows-x64-Setup.exe，保留专用网络规则。
+
+   ```powershell
+   .\.venv\Scripts\python.exe -m pip install ".[dev]"
+   .\.venv\Scripts\python.exe scripts\build.py
+   ```
+
+3. 两端用同一局域网，关闭游戏模式和暂停，检查屏幕布局中两台电脑边缘相接。已有配对可直接使用。首次连接时在两端核对六位码。Mac 打开「文本编辑」，用 Windows 鼠标越过相接边缘，点击文档中央。
+4. 用苹果键盘输入一行文字，长按一个字母，然后按 Shift 和 Command+Tab。每一步都用 Windows 鼠标移动并点击。应看到文字进入 Mac 应用，普通应用能切换，指针继续响应 Windows 鼠标，Mac 仍显示「正在接收远端键鼠」。
+5. 按住苹果键盘 Shift，用 Windows 鼠标推回入口边缘，应停在 Mac。松开 Shift 后再向 Windows 推动一次，应立即返回。连续往返 10 次，再在两端逐个测试接管。主动移动 Mac 本地鼠标、点击或实际滚动应结束共享；Control+Option+Esc（Mac）及 Ctrl+Alt+Esc（Windows）均应能收回。
+6. 检查触控板惯性时，在 Mac 上快速滚动并抬手，趁页面仍在滑动用 Windows 鼠标跨入。余下惯性应保持接收。在 Windows 普通窗口和开启了全屏保护的全屏应用之间分别验证：普通焦点切换保持共享，命中游戏保护则收回。最后退出活动对端，确认源端光标恢复、按键无残留。
+
+需要现场证据时，先退出常驻实例，再用 --diagnostics 启动两端。Mac 的可执行文件为 /Applications/MouseShare.app/Contents/MacOS/MouseShare。两端分别在 ~/Library/Application Support/MouseShare/input-health.json 和 %LOCALAPPDATA%\MouseShare\input-health.json 查看状态与计数。记录触发时间、手上操作和两端状态；该快照不保存键值或鼠标轨迹。
+
+<a id="windows-ctrl-dictation"></a>
+
+## v0.7.7 本地候选 · Windows 键盘的 Control 与 Mac 听写
+
+[本次反馈](persona://task/todo_42c12bf344bfd385)使用的是 Windows 键盘。[上次反馈](persona://task/todo_bb560c5a3231151c)使用的是 Mac 本地键盘，修复基线为 `4c01b29d`。
+
+### 事件路径与复现
+
+- Windows 的 `WindowsBackend.key_proc` 从低级键盘钩子读取按下、抬起和扩展位。左／右 Ctrl 的扫描码为 `1D`／`E0 1D`，发送 HID 224／228。旧版在扫描码缺失、虚拟键为通用 Control 时，回退映射可能丢掉右侧扩展位。单独 Ctrl 在 `BaseBackend.physical` 中没有绑定命令。切换需要 Ctrl+Alt+空格，紧急收回需要 Ctrl+Alt+Esc。Windows 的边缘压力在鼠标原始移动路径计算。[Win32 钩子字段](https://learn.microsoft.com/en-us/windows/win32/api/winuser/ns-winuser-kbdllhookstruct) · [Windows 键盘消息与重复按下](https://learn.microsoft.com/en-us/windows/win32/inputdev/wm-keydown)
+- 回切用两个引擎即可复现。Mac 先处理到达返回边的向外移动，Windows 在回切消息送达前按住 Ctrl，或已完成一次按下和松开。旧版 `Engine.receive`／`route` 仍执行旧请求，Windows 释放捕获并把指针移回。无布局的接收端甚至在得到源端确认前就释放了控制。布局开／关、Ctrl 仍按住／已松开共四种次序均在基线重现。若指针静止且没有在途的边缘请求，单独 Ctrl 无法发起边缘回切。用户反馈当时的双机记录缺失，无法确认每一次跳回都符合这个时序。
+- 两端均为候选时，源端给移动附上当前输入序号。新的按键或按钮事件更新序号。接收端沿原连接回传触发移动的序号，保留控制直至源端确认。源端忽略过期请求及按键仍按住时的请求。松开后，下一次真正向外推动即可返回。旧端继续使用原协议。紧急收回、游戏保护及断开仍能释放输入。
+- Mac 上 `MacBackend.key` 创建的 Control 本来就是 Quartz `flagsChanged`。旧代码随后覆写 flags，左右 Ctrl 均只剩 `0x40000`，还会把已按住修饰键的重复 down 再发一次。候选为左 Ctrl 保留 `0x40001`、右 Ctrl 保留 `0x42000`（仅列 Control 相关位）。一次长按只有一次按下和一次抬起，双击则保留两对。事件带 MouseShare 标记，回到本机监听回调时直接交还系统。普通字母保持自动重复。听写如何识别该手势取决于目标端实际设置及输入法。[Apple 修饰键事件](https://developer.apple.com/documentation/appkit/nsresponder/flagschanged%28with%3A%29) · [Apple 左右修饰位定义](https://github.com/apple-oss-distributions/IOHIDFamily/blob/main/IOHIDSystem/IOKit/hidsystem/IOLLEvent.h)
+
+### 双机实测表
+
+在 Windows 10/11 x64 与 Apple Silicon Mac 上退出旧实例，分别启动同一提交的 0.7.7 候选，核对两端版本、配对和屏幕相接方向。Mac 检查辅助功能与输入监控。记录系统版本、使用的听写软件、已选快捷键、键盘左／右侧限制和「交换 Ctrl 与 ⌘ / Win」状态。验证 Windows Ctrl 时在 Mac 关闭交换；开启交换时 Windows Ctrl 会映射为 Command。关闭游戏模式，在普通窗口中测试。
+
+在「系统设置 → 键盘 → 听写」打开听写，核对麦克风、语言和快捷键。以 Mac 本地键盘在「文本编辑」的空白文档做一次基线，说一句短语并确认落字。如果使用第三方按住说话，在该软件中核对并验证其长按绑定。只把本机已能触发的手势计入远端语音的分母。记录不适用的手势及原因。[Apple 听写及快捷键设置](https://support.apple.com/zh-cn/guide/mac-help/mh40584/mac)
+
+| 操作 | 判定与记录 |
+| --- | --- |
+| 用 Windows 鼠标跨入 Mac，点击文档中央。双手离开 Mac 键盘和触控板。保持鼠标静止，用 Windows 左、右 Ctrl 各单按、松开，再分别按住 5 秒后松开。 | 逐次记录 Windows 显示正在控制、Mac 显示正在接收。单按只按该绑定的定义判定。按住期指针留在 Mac，松开后可正常输入字母，Ctrl 无残留。 |
+| 对本地基线已通过的双击绑定，用对应侧 Windows Ctrl 连按两次并松开，说一句短语。每轮结束听写，再做下一轮，共 10 轮。 | 分别记录听写指示出现次数、文字进入 Mac 文档次数、意外回切次数。后两次单击之间留足间隔作为反例，与本机基线对照。 |
+| 对已配置按住说话的系统或应用，Windows Ctrl 按住 3–5 秒，说出短语再松开；另做一次只按住、全程静止。 | 启动和停止时机与本机基线一致。记录文字落点和控制状态；单次长按不应变成多次触发。 |
+| 在 Mac 返回边附近重复双击。再按住 Windows Ctrl，向 Windows 推到边缘，停住，原地松开。最后重新向外推一次。另在向外推动的同时开始按 Ctrl，重复 10 次。 | 已在 Mac 接收状态且 Ctrl 按住时应保持接收。松开本身无回切，新向外移动可立即返回。竞态试验记录先后顺序；若回切早于 Ctrl 按下，该轮单独计数。 |
+| 重新进入 Mac，按 Ctrl+Alt+空格，再分别测试 Ctrl+Alt+Esc、Mac 本地鼠标主动接管、按住 Ctrl 时断开连接。重新连接并打字。 | 显式收回应成功，断开后两端恢复本机控制、无 Ctrl 残留。苹果键盘打字仍按上一节复测。 |
+
+如遇跳回，以 `--diagnostics` 启动两端。对齐触发时间和两端版本，保存事前／事后 `input-health.json`（路径见上一节）。检查 `state`、`captured`、`physical_keys`、`injected_keys`、`edge_pressure_moves`、`timeouts` 和 Windows 的 `ignored_edge_requests`。最后一个计数增加表示源端曾忽略回切请求。边缘压力计数仅覆盖 Windows 本机模式的原始碰边补偿。健康快照不会记录具体键值，也可能漏过双击中的瞬时状态。实体听写通过须同时记录手势、听写界面、文字落点和指针所有权。
+
+### 自动化复核入口
+
+运行 `python -m pytest -q tests/test_engine.py tests/test_native.py tests/test_windows_edges.py tests/test_protocol.py tests/test_end_to_end.py tests/test_mesh.py`。在 macOS 检查真实 Quartz 对象的事件类型、左右标志与释放清理；在 Windows 检查 `KeyHook` 的普通／扩展扫描码、无扫描码回退、普通键重复和 Ctrl 不产生边缘压力。引擎测试刻意延后返回包，TLS 测试核对两侧 Ctrl 的完整事件顺序。这些测试可独立复跑。听写指示、麦克风和落字按上表现场记录。
+
+<a id="mac-receiver-cursor"></a>
+
+## v0.7.8 本地候选 · 在接收端 Mac 上打字时的指针
+
+[闪烁反馈](persona://task/todo_a163991db9c6e77b)。用 Windows 鼠标进入 Mac，在原应用的文本区输入，分开观察原生箭头或 I 形指针、MouseShare 彩色光圈。只操作 Mac 物理键盘时，两端应持续处在 sending／receiving，光圈应留在同一位置。文本应用可以按键隐藏原生指针，实际移动 Windows 鼠标应能正常恢复。[Apple 光标行为](https://developer.apple.com/documentation/appkit/nscursor/sethiddenuntilmousemoves(_:))
+
+两端的运行实例支持用 `--minimized --diagnostics` 开启本地计数。在指针静止且窗口未被遮挡或重新显示的一个打字区间，比较 Mac 的 `receiving_local_keydowns`、`pointer_ring_paints`、`stationary_moves_skipped` 及两端的 `recent_states`、`attempts`、`tap_interruptions`。按下计数应增加，定时轮询不应导致重绘。窗口暴露、初次显示和改色可正常重绘。采样不含键值。边界处按住 Mac 修饰键持续向外推，松开并再推一次仍可正常返回。关闭光圈设置后再测一次，以辨认原生指针的表现。
+
+## v0.7.9 本地诊断版 · Persona 输入时的闪烁
+
+[本轮议题](persona://task/todo_60c86601a95f88b9)。判定闪烁修复需要在真实桌面的视频中分别看清原生指针与彩色光圈，并将变化帧的时间对到同一台 Mac 的接收、注入、光圈和本地按键记录。同窗口、相同输入方式的修复前后复测均须注明控制状态。缺少前后视频时，验收记录填写「未验证」，单测、隐藏 API 调用和静止重绘计数可作旁证。
+
+以 `--minimized --pointer-trace` 运行两端，已运行的实例也能接收这个选项。事件日志按容量轮换，普通 `--diagnostics` 仅开启健康计数。退出并正常启动可结束详细记录。Mac 本机的采集助手可用以下命令构建，依赖系统 Swift 编译器和本机构建签名配置。
+
+```sh
+scripts/build-pointer-capture.sh "$HOME/Applications/MouseShare 指针采集.app"
+```
+
+打开采集器，首次按系统提示授予该采集器屏幕录制权限并重新打开。用 Windows 鼠标进入 Mac，点击 Persona 的空白输入框，把指针留在输入框的空白处。检测到 Persona 在前台、Mac 正在接收且指针停稳后，听到提示音，用 Mac 自带键盘输入测试文字 20 秒。采集器最多等 3 分钟。完成后 Finder 定位到本次样本。辅助功能和输入监控须在 MouseShare 中就绪，Windows 共享须可用。
+
+样本保存在 `~/Library/Application Support/MouseShare/PointerSamples/`。画面仅包括开始时指针周围 128×128 个逻辑点，无音频；ScreenCaptureKit 请求最高 60 Hz，并保留实际提交的视频帧时间。用 `frames.csv` 的 unix_ms 对齐 `mac.jsonl` 的 wall_ms，在图像中心和光圈边缘分别查看像素。按 `interval.json` 的 windows_minus_mac_ms 从 Windows 时间减去偏移，同时报告误差。使用本机现有的 `ssh win` 归档 Windows 片段；访问失败时保留本机录像并注明缺少远端片段。静止画面可能少于 60 帧/秒，报告实际帧距和丢帧数。把原始视频保存在本机，任何可外发片段需先检查取景区域中的文字。
+
+## v0.7.10 · Mac 接收端打字、点击与输入法
+
+[同一待办的后续验收](persona://task/todo_60c86601a95f88b9)。本轮采用自然使用日志和独立测试窗口，由执行者采集。用 Mac 的按下与抬起时间划定打字区间，将 Windows 发送、Mac 收包、Quartz 投递、光圈位置和接管记录按时钟对齐。macOS 26.7.1 的 07:19 样本有 50 次本地按下和 50 次抬起，区间内收到并投递 94 次移动，光圈移动 69 次。没有记录到释放控制或光圈显隐。已有 07:16 录像与该打字时段不重叠。
+
+0.7.10 保留打字后 150 毫秒内的一个逻辑点净位移，继续同向移动、点击、滚动或窗口到期时投递所需位置，反向抵消时保持静止。回切边缘的判断继续使用实际位移。远端点击直接采用有序输入流中的坐标。已安装版本在 macOS 与 Windows 均报告一个对端，新旧 Mac 包的签名要求互相验证通过，新包已从安装位置实测继承两项权限。
+
+- 使用 `python -m pytest -q tests/test_engine.py tests/test_native.py` 复核短时微移、慢速移动、点击落点、左右 Ctrl 和软件合成粘贴。Windows 文件 offer 的到达次序由 `tests/test_file_clipboard.py` 覆盖。
+- 原生测试检查当前文本客户端、TSM 文档、焦点及上屏。Chrome 测试检查 textarea、焦点和 compositionend。窗口定向测试已验证可以点击后直接提交“你”，仍缺豆包真实语音失败当次的提交记录。系统指针可见性已测到随按键由可见转为隐藏，Persona 中反复显隐的前后画面仍缺。

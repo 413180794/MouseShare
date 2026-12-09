@@ -191,6 +191,71 @@ def test_receiver_return_edge_and_local_takeover(tmp_path):
     assert engine.state == "local"
 
 
+@pytest.mark.parametrize('state', ['receiving', 'standby'])
+@pytest.mark.parametrize('event', [
+    dict(type='move', x=1919, y=500, dx=0, dy=0),
+    dict(type='scroll', dx=0, dy=0),
+    dict(type='button', button=1, down=False),
+    dict(type='key', key=4, down=False),
+])
+def test_idle_samples_and_trailing_releases_keep_flow(tmp_path, state, event):
+    engine, _ = setup(tmp_path)
+    engine.receive(dict(type='enter', edge='left', position=.5))
+    if state == 'standby':
+        engine.receive(dict(type='standby'))
+    engine.physical(event)
+    assert engine.state == state
+    assert engine.session.messages == [dict(type='entered')]
+
+
+@pytest.mark.parametrize('event', [
+    dict(type='move', x=1919, y=500, dx=5, dy=0),
+    dict(type='button', button=1, down=True),
+    dict(type='scroll', dx=0, dy=-1),
+])
+def test_pointer_takeover_requires_new_event_for_reverse_handoff(tmp_path, event):
+    engine, _ = setup(tmp_path)
+    engine.receive(dict(type='enter', edge='left', position=.5))
+    engine.peer_available = True
+    engine.physical(event)
+    assert engine.state == 'local'
+    assert engine.session.messages == [dict(type='entered'), dict(type='release')]
+    engine.physical(dict(type='move', x=1919, y=500, dx=3, dy=0))
+    assert engine.state == 'pending'
+
+
+def test_ordinary_foreground_change_keeps_control_until_game_protection(tmp_path):
+    engine, now = setup(tmp_path)
+    hit_edge(engine, now)
+    engine.receive(dict(type='entered'))
+    for process in ('notepad.exe', 'explorer.exe'):
+        engine.backend.process = process
+        now[0] += 1
+        engine.tick()
+        assert engine.state == 'sending' and engine.backend.captured
+    engine.backend.fullscreen = True
+    now[0] += 1
+    engine.tick()
+    assert engine.game and engine.state == 'local' and not engine.backend.captured
+
+
+def test_unused_connection_closing_for_same_peer_preserves_active_session(tmp_path):
+    engine, now = setup(tmp_path)
+    active = engine.session
+    active.peer_id = 'b' * 64
+    active.peer_features = ['multi-v1']
+    engine.sessions[active.peer_id] = active
+    hit_edge(engine, now)
+    engine.receive(dict(type='entered', flow=engine.flow))
+    other = FakeSession()
+    other.peer_id = active.peer_id
+    engine.handle(dict(type='disconnected', session=other))
+    assert engine.state == 'sending' and engine.backend.captured
+    assert engine.session is active and engine.sessions[active.peer_id] is active
+    engine.handle(dict(type='disconnected', session=active))
+    assert engine.state == 'local' and not engine.backend.captured
+
+
 def test_simultaneous_enter_returns_to_local(tmp_path):
     engine, now = setup(tmp_path)
     hit_edge(engine, now)
@@ -459,3 +524,115 @@ def test_coalesced_reversal_preserves_latest_outward_direction(tmp_path):
     assert event['dx'] == 0
     engine.physical(event)
     assert engine.state == 'pending' and engine.health()['attempts'] == 1
+
+
+@pytest.mark.parametrize('layout_enabled', [False, True])
+@pytest.mark.parametrize('already_released', [False, True])
+def test_late_edge_request_cannot_split_a_ctrl_gesture(tmp_path, layout_enabled, already_released):
+    from mouseshare.topology import Rect
+
+    source, _ = setup(tmp_path / 'windows')
+    target, _ = setup(tmp_path / 'mac')
+    a, b = 'a' * 64, 'b' * 64
+    for node, own, peer in [(source, a, b), (target, b, a)]:
+        node.local_id = own
+        node.session.peer_id = peer
+        node.session.peer_features = ['multi-v1', 'edge-input-v1']
+        node.sessions[peer] = node.session
+        node.availability[peer] = True
+        node.backend.emit = node.physical
+        if layout_enabled:
+            node.settings.set(desktop_layout=dict(enabled=True, revision=1, author=a, nodes={
+                a: Rect(0, 0, 320, 180).data(), b: Rect(320, 0, 320, 180).data()}))
+
+    source.begin(source.session, 'right', .5)
+    target.receive(source.session.messages[-1])
+    source.receive(target.session.messages[-1])
+    flow = source.flow
+
+    def push_out():
+        source.backend.physical(dict(type='move', x=0, y=500, dx=-20, dy=0))
+        target.receive(source.session.messages[-1])
+
+    def ctrl(down):
+        assert source.backend.physical(dict(type='key', key=224, down=down))
+        target.receive(source.session.messages[-1])
+
+    push_out()
+    delayed = target.session.messages[-1]
+    ctrl(True)
+    if already_released:
+        ctrl(False)
+    source.receive(delayed)
+    assert source.health()['ignored_edge_requests'] == 1
+    assert source.state == 'sending' and target.state == 'receiving'
+    assert source.flow == target.flow == flow and source.backend.captured
+    if not already_released:
+        assert target.backend.injected_keys == {224}
+        before = len(target.session.messages)
+        push_out()
+        assert len(target.session.messages) == before
+        ctrl(False)
+    assert not source.backend.keys and not target.backend.injected_keys
+    push_out()  # A new outward push at the same pixel may return immediately.
+    source.receive(target.session.messages[-1])
+    target.receive(source.session.messages[-1])
+    assert source.state == target.state == 'local' and not source.backend.captured
+
+
+def test_stationary_remote_samples_preserve_cursor_and_still_route_at_edge(tmp_path):
+    target, _ = setup(tmp_path)
+    target.backend.local_keyboard_reclaims = False
+    target.receive(dict(type='enter', edge='right', position=.5))
+    entry = target.remote_position
+    target.backend.keys.add(225)
+    target.physical(dict(type='key', key=225, down=True))
+    target.remote_move(0, 0, 1)
+    assert target.backend.moves == [entry]
+    target.remote_move(-20, 0, 1)
+    edge = (0, entry[1])
+    assert target.backend.moves == [entry, edge]
+    target.remote_move(-1, 0, 1)
+    target.backend.keys.clear()
+    target.physical(dict(type='key', key=225, down=False))
+    target.remote_move(-1, 0, 1)
+    assert target.backend.moves == [entry, edge]
+    assert [m['type'] for m in target.session.messages] == ['entered', 'return']
+    assert target.state == 'receiving'
+    # Drag targets may rely on continuing drag events at a stationary edge.
+    target.backend.injected_buttons.add(1)
+    target.remote_move(-1, 0, 1)
+    assert target.backend.moves == [entry, edge, edge]
+    assert target.health()['stationary_moves_skipped'] == 3
+    assert target.health()['receiving_local_keydowns'] == 1
+
+
+def test_typing_defers_jitter_preserves_fine_motion_and_clicks(tmp_path):
+    target, now = setup(tmp_path)
+    target.backend.local_keyboard_reclaims = False
+    target.receive(dict(type='enter', edge='right', position=.5))
+    x, y = target.remote_position
+    target.physical(dict(type='key', key=4, down=True))
+    target.remote_move(1, 0)
+    target.remote_move(-1, 0)
+    assert target.backend.moves == [(x, y)]
+    target.remote_move(.5, 0)
+    target.remote_move(1, 0)
+    assert target.backend.moves[-1] == (x+1.5, y)
+    target.remote_move(0, 1)
+    assert target.backend.moves[-1] == (x+1.5, y)
+    now[0] += .16
+    target.tick()
+    assert target.backend.moves[-1] == (x+1.5, y+1)
+    target.physical(dict(type='key', key=4, down=True))
+    target.remote_move(-1, 0)
+    target.receive(dict(type='button', button=1, down=True))
+    assert target.backend.moves[-1] == (x+.5, y+1)
+    target.remote_move(1, 0)
+    assert target.backend.moves[-1] == (x+1.5, y+1)
+    target.receive(dict(type='button', button=1, down=False))
+    target.remote_move(.25, 0)
+    target.release(False)
+    target.receive(dict(type='enter', edge='right', position=.5))
+    target.remote_move(1, 0)
+    assert target.backend.moves[-1] == (x+1, y)

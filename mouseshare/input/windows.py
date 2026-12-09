@@ -5,7 +5,7 @@ from ctypes import wintypes as W
 
 from ..i18n import tr
 from .base import MARKER, BaseBackend
-from .keymap import HID_TO_WIN, WIN_SCANS
+from .keymap import HID_TO_WIN, WIN_SCANS, WIN_VK_DIRECT, WIN_VK_ZERO_SCAN_NAV
 from .windows_cursor import WindowsCursorShield
 
 U = C.WinDLL("user32", use_last_error=True)
@@ -115,12 +115,21 @@ U.GetMessageW.argtypes = [C.POINTER(W.MSG), W.HWND, W.UINT, W.UINT]
 U.TranslateMessage.argtypes = [C.POINTER(W.MSG)]
 U.DispatchMessageW.argtypes = [C.POINTER(W.MSG)]
 U.DispatchMessageW.restype = LRESULT
+U.GetKeyState.argtypes = [C.c_int]
+U.GetKeyState.restype = C.c_short
 K.GetModuleHandleW.argtypes = [W.LPCWSTR]
 K.GetModuleHandleW.restype = W.HMODULE
 K.OpenProcess.argtypes = [W.DWORD, W.BOOL, W.DWORD]
 K.OpenProcess.restype = W.HANDLE
 K.QueryFullProcessImageNameW.argtypes = [W.HANDLE, W.DWORD, W.LPWSTR, C.POINTER(W.DWORD)]
 K.CloseHandle.argtypes = [W.HANDLE]
+
+
+LOCK_KEYS = (
+    ("num", 0x90, 83),     # VK_NUMLOCK -> HID 83
+    ("caps", 0x14, 57),    # VK_CAPITAL -> HID 57
+    ("scroll", 0x91, 71),  # VK_SCROLL -> HID 71
+)
 
 
 class MonitorInfo(C.Structure):
@@ -232,7 +241,7 @@ class WindowsBackend(BaseBackend):
     def capture(self, enabled):
         if enabled:
             self._cursor_shield.set_enabled(True)
-        self.captured = bool(enabled)
+        super().capture(bool(enabled))
         if not enabled:
             self._cursor_shield.set_enabled(False)
         self.raw_absolute.clear()
@@ -307,7 +316,8 @@ class WindowsBackend(BaseBackend):
                     # baseline, while remaining invisible to physical input.
                     self.last = (data.pt.x, data.pt.y)
                 return U.CallNextHookEx(None, code, msg, pointer)
-            if data.flags & 1:
+            injected = bool(data.flags & 1)
+            if injected and not (self.captured and self.forward_injected):
                 return U.CallNextHookEx(None, code, msg, pointer)
             x, y = data.pt.x, data.pt.y
             if msg == 0x0200:
@@ -334,7 +344,12 @@ class WindowsBackend(BaseBackend):
                 else:
                     return U.CallNextHookEx(None, code, msg, pointer)
                 event = {"type": "button", "button": button, "down": down}
-            if self.physical(event):
+            if injected:
+                if self.forwarded_injected(event):
+                    return 1
+            elif self.passthrough(event):
+                return U.CallNextHookEx(None, code, msg, pointer)
+            elif self.physical(event):
                 return 1
         except Exception:
             self.captured = False
@@ -345,18 +360,39 @@ class WindowsBackend(BaseBackend):
         if code >= 0:
             try:
                 data = C.cast(pointer, C.POINTER(KeyHook)).contents
-                if data.dwExtraInfo != MARKER and not data.flags & 0x10:
-                    scan = data.scanCode | (0xE000 if data.flags & 1 else 0)
-                    key = WIN_SCANS.get(scan)
-                    if key is None:
-                        # Some firmware / keyboard layouts omit a scan code.
-                        # Prefer the physical code, then ask Windows for its VK mapping.
-                        key = WIN_SCANS.get(U.MapVirtualKeyW(data.vkCode, 4))
-                    if key and self.physical({"type": "key", "key": key,
-                                              "down": msg in (0x0100, 0x0104)}):
-                        return 1
-                    if key is None and self.captured:
-                        return 1
+                if data.dwExtraInfo != MARKER:
+                    injected = bool(data.flags & 0x10)
+                    if not injected or (self.captured and self.forward_injected):
+                        key = WIN_VK_DIRECT.get(data.vkCode)
+                        if key is None:
+                            if data.vkCode == 0xA3 and data.scanCode in (0, 0x1D):
+                                key = 228
+                            elif data.vkCode == 0xA5 and data.scanCode in (0, 0x38):
+                                key = 230
+                            elif data.scanCode == 0 and data.vkCode in WIN_VK_ZERO_SCAN_NAV:
+                                key = WIN_VK_ZERO_SCAN_NAV[data.vkCode]
+                            else:
+                                scan = data.scanCode | (0xE000 if data.flags & 1 else 0)
+                                key = WIN_SCANS.get(scan)
+                                if key is None:
+                                    # Some firmware / keyboard layouts omit a scan code.
+                                    # Prefer the physical code, then ask Windows for its VK mapping.
+                                    mapped = U.MapVirtualKeyW(data.vkCode, 4)
+                                    extended = mapped | (0xE000 if data.flags & 1 else 0)
+                                    key = WIN_SCANS.get(extended, WIN_SCANS.get(mapped))
+                        event = {"type": "key", "key": key, "down": msg in (0x0100, 0x0104)} if key else None
+                        if injected:
+                            if event and self.forwarded_injected(event):
+                                return 1
+                            if key is None and self.captured:
+                                return 1
+                        else:
+                            if event and self.passthrough(event):
+                                return U.CallNextHookEx(None, code, msg, pointer)
+                            if event and self.physical(event):
+                                return 1
+                            if key is None and self.captured:
+                                return 1
             except Exception:
                 self.captured = False
                 self.emit({"type": "command", "action": "panic"})
@@ -386,6 +422,20 @@ class WindowsBackend(BaseBackend):
             value.ki = KeyInput(0, scan & 0xFF, flags, 0, MARKER)
             self.send(value)
             self.injected_keys.add(key) if down else self.injected_keys.discard(key)
+
+    def lock_states(self):
+        return {name: bool(U.GetKeyState(vk) & 1) for name, vk, _ in LOCK_KEYS}
+
+    def sync_locks(self, states):
+        if not states:
+            return
+        with self.inject_lock:
+            current = self.lock_states()
+            for name, _, hid in LOCK_KEYS:
+                desired = states.get(name)
+                if type(desired) is bool and current.get(name) != desired:
+                    self.key(hid, True)
+                    self.key(hid, False)
 
     def button(self, button, down):
         with self.inject_lock:

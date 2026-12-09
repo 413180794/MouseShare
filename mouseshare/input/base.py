@@ -3,6 +3,7 @@ import threading
 import time
 
 from ..i18n import tr
+from .keymap import parse_passthrough_triggers
 
 MARKER = 0x4D534852
 CTRL = {224, 228}
@@ -10,6 +11,7 @@ ALT = {226, 230}
 
 
 class BaseBackend:
+    local_keyboard_reclaims = True
     shortcuts = {41: "panic", 69: "game", 6: "share_copy", 25: "share_paste", 44: "switch_peer"}
     shortcut_modifiers = (CTRL, ALT)
     copy_modifier = CTRL
@@ -20,6 +22,13 @@ class BaseBackend:
         self.error = ""
         self.keys = set()
         self.buttons = set()
+        self.forwarded_keys = set()
+        self.forwarded_buttons = set()
+        self.forward_injected = False
+        self.passthrough_buttons = frozenset()
+        self.passthrough_keys = frozenset()
+        self.active_passthrough_buttons = set()
+        self.active_passthrough_keys = set()
         self.injected_keys = set()
         self.injected_buttons = set()
         self.inject_lock = threading.RLock()
@@ -36,6 +45,8 @@ class BaseBackend:
         self.last_local = time.monotonic()
         if event["type"] == "key":
             key, down = event["key"], event["down"]
+            if self.captured and 224 <= key <= 231 and down and key in self.keys:
+                return True  # A held modifier has no typematic transitions to forward.
             if down:
                 self.keys.add(key)
             else:
@@ -72,17 +83,117 @@ class BaseBackend:
             self.capture(False)
         return captured and accepted is not False
 
+    def configure(self, *, forward_injected=False, passthrough_triggers=()):
+        buttons, keys, _, _ = parse_passthrough_triggers(passthrough_triggers)
+        self.forward_injected = bool(forward_injected)
+        self.passthrough_buttons = buttons
+        self.passthrough_keys = keys
+
+    def should_passthrough(self, event):
+        if not self.captured:
+            return False
+        kind = event["type"]
+        down = bool(event.get("down", True))
+        if kind == "button":
+            button = event["button"]
+            if not down:
+                if button in self.active_passthrough_buttons:
+                    return True
+                if not self.forward_injected or button in self.buttons:
+                    return False
+                return button in self.passthrough_buttons
+            if not self.forward_injected:
+                return False
+            if button in self.active_passthrough_buttons:
+                return True
+            return button in self.passthrough_buttons and button not in self.buttons
+        if kind == "key":
+            key = event["key"]
+            if not down:
+                if key in self.active_passthrough_keys:
+                    return True
+                if not self.forward_injected or key in self.keys or key in self.hotkey_keys:
+                    return False
+                return key in self.passthrough_keys
+            if not self.forward_injected:
+                return False
+            if key in self.active_passthrough_keys:
+                return True
+            if key not in self.passthrough_keys or key in self.hotkey_keys or key in self.keys:
+                return False
+            if self.keys & CTRL and self.keys & ALT:
+                return False
+            return True
+        return False
+
+    def passthrough(self, event):
+        if not self.should_passthrough(event):
+            return False
+        kind = event["type"]
+        down = bool(event.get("down", True))
+        if kind == "button":
+            button = event["button"]
+            if down:
+                self.active_passthrough_buttons.add(button)
+            else:
+                self.active_passthrough_buttons.discard(button)
+        elif kind == "key":
+            key = event["key"]
+            if down:
+                self.active_passthrough_keys.add(key)
+            else:
+                self.active_passthrough_keys.discard(key)
+        return True
+
+    def forwarded_injected(self, event):
+        if not (self.captured and self.forward_injected):
+            return False
+        if event["type"] == "key":
+            key, down = event["key"], event["down"]
+            if 224 <= key <= 231 and down and key in self.forwarded_keys:
+                return True
+            if down:
+                self.forwarded_keys.add(key)
+            else:
+                self.forwarded_keys.discard(key)
+        elif event["type"] == "button":
+            if event["down"]:
+                self.forwarded_buttons.add(event["button"])
+            else:
+                self.forwarded_buttons.discard(event["button"])
+        accepted = self.emit({**event, "_injected": True})
+        if accepted is False:
+            self.capture(False)
+            return False
+        return True
+
     def capture(self, enabled):
         self.captured = enabled
+        if not enabled:
+            self.forwarded_keys.clear()
+            self.forwarded_buttons.clear()
+            self.active_passthrough_keys.clear()
+            self.active_passthrough_buttons.clear()
 
     def cursor_hidden(self, hidden):
         self.cursor_is_hidden = bool(hidden)
+
+    def button_at(self, button, down, position):
+        self.button(button, down)
 
     def focus_token(self):
         return None
 
     def reconcile_physical(self):
         """Platforms may recover releases missed while native monitoring was interrupted."""
+        return None
+
+    def lock_states(self):
+        """Return toggle-key states (e.g. num/caps/scroll) when supported by the platform."""
+        return {}
+
+    def sync_locks(self, states):
+        """Align local toggle-key states with the remote controller on entry."""
         return None
 
     def clipboard_shortcut(self, action):
