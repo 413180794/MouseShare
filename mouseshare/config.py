@@ -33,6 +33,7 @@ class Settings:
             "game_processes": list(DEFAULT_PROCESSES), "game_catalog_version": CATALOG_VERSION,
             "peers": {}, "startup": False,
             "forward_injected": False, "passthrough_triggers": [],
+            "run_as_admin": False, "auto_check_updates": True,
             "language": "system",
         }
         if self.path.exists():

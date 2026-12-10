@@ -5,6 +5,7 @@ from PySide6.QtCore import Qt, QTimer, QUrl
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import QHBoxLayout, QScrollArea, QVBoxLayout
 
+from .elevation import relaunch_as_admin
 from .i18n import tr
 from .i18n_widgets import QDialog, QPushButton, QWidget
 from .ui import StatusBadge, card, text_label
@@ -18,14 +19,17 @@ MAC_PERMISSIONS = {
 
 
 class PermissionGuide(QDialog):
-    def __init__(self, backend, retry, parent=None, *, platform=None, status_provider=None, demo=False):
+    def __init__(self, backend, retry, parent=None, *, platform=None, status_provider=None, demo=False, on_elevate=None):
         super().__init__(parent)
         self.backend, self.retry = backend, retry
         self.platform = platform or sys.platform
         self.status_provider = status_provider or backend.permission_status
         self.demo = demo
+        self.on_elevate = on_elevate
         self._retried = False
         self.rows = {}
+        self.elevate_button = None
+        self.elevation_badge = None
         self.setWindowTitle(tr('MouseShare · 键鼠权限设置'))
         self.resize(620, 700 if self.platform == "darwin" else 500 if self.platform.startswith('linux') else 380)
         self.setMinimumSize(540, 360)
@@ -78,6 +82,22 @@ class PermissionGuide(QDialog):
             section.addWidget(text_label(tr('如果输入服务未就绪，先点击「重新检查」。仍无法恢复时，请退出并重新打开 MouseShare，并确认它运行在当前登录的桌面中。'), "hint", True))
             section.addWidget(text_label(tr('电脑发现或连接失败时，请检查两台电脑是否在同一局域网，以及 Windows 专用网络的 MouseShare 防火墙规则。'), "hint", True))
             body.addWidget(box)
+            elev_box, elev_section = card()
+            elev_section.setSpacing(10)
+            elev_heading = QHBoxLayout()
+            elev_heading.addWidget(text_label(tr('高权限游戏与组合键兼容'), "section"), 1)
+            self.elevation_badge = StatusBadge()
+            elev_heading.addWidget(self.elevation_badge)
+            elev_section.addLayout(elev_heading)
+            elev_section.addWidget(text_label(
+                tr('若 A 机或 B 机上的游戏（如梦幻西游等）以管理员身份运行，Windows UIPI 会阻止普通权限程序捕获或注入 Alt+E／Alt+F 等组合键。以管理员身份运行 MouseShare 可解决此隔离限制。'),
+                "hint", True,
+            ))
+            self.elevate_button = QPushButton(tr('以管理员身份重启'))
+            self.elevate_button.setObjectName("primary")
+            self.elevate_button.clicked.connect(self._request_elevation)
+            elev_section.addWidget(self.elevate_button, 0, Qt.AlignmentFlag.AlignLeft)
+            body.addWidget(elev_box)
         body.addStretch()
         self.feedback = text_label("", "hint", True)
         layout.addWidget(self.feedback)
@@ -112,6 +132,16 @@ class PermissionGuide(QDialog):
             self.feedback.setText(tr('请手动打开：系统设置 → 隐私与安全性 → {p0}，然后开启 MouseShare。', p0=title))
         self.refresh()
 
+    def _request_elevation(self):
+        if self.demo:
+            self.feedback.setText(tr('演示：将通过 Windows UAC 请求以管理员身份重启 MouseShare。'))
+            return
+        if self.on_elevate:
+            self.on_elevate()
+            return
+        if not relaunch_as_admin():
+            self.feedback.setText(tr('未获得管理员授权，将继续以普通权限运行。'))
+
     def recheck(self):
         self._retried = False
         if self.platform != "darwin":
@@ -143,6 +173,14 @@ class PermissionGuide(QDialog):
         else:
             ready = self.backend.ready()
             self.summary.setText(tr('输入服务已就绪。') if ready else getattr(self.backend, 'error', '') or tr('输入服务暂未就绪，请重新检查。'))
+            if self.elevation_badge and self.elevate_button:
+                elevated = bool(getattr(self.backend, 'is_elevated', lambda: False)())
+                self.elevation_badge.set_status(
+                    tr('管理员权限') if elevated else tr('普通权限'),
+                    "active" if elevated else "idle",
+                )
+                self.elevate_button.setEnabled(not elevated)
+                self.elevate_button.setText(tr('当前已以管理员身份运行') if elevated else tr('以管理员身份重启'))
         self.done_button.setText(tr('完成') if ready else tr('稍后设置'))
         role = "primary" if ready else ""
         if self.done_button.objectName() != role:

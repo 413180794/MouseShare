@@ -45,6 +45,7 @@ class Engine:
         self.peer_available = self.paused = self.system_blocked = False
         self.manual_game = settings.get('game_mode')
         self.auto_reason = self.error = ''
+        self.elevated_foreground = ''
         self.route_edge = None
         self.input_epoch = 0
         self.input_revision = 0
@@ -277,6 +278,7 @@ class Engine:
                 if target and self.availability.get(peer_id(target), self.peer_available):
                     for key in list(self.backend.keys):
                         self.backend.key(key, False)
+                    self.backend.keys.clear()
                     self.handoff_side = self.settings.get('side')
                     self.handoff_ratio = 0.5
                     self.handoff_point = None
@@ -432,6 +434,9 @@ class Engine:
         locks = self.backend.lock_states()
         if locks:
             message['locks'] = locks
+        modifiers = self.backend.active_modifiers()
+        if modifiers:
+            message['modifiers'] = modifiers
         self.send(message)
 
     def tick(self):
@@ -455,6 +460,8 @@ class Engine:
                 self.system_blocked = blocked
                 self.release(True)
                 self.announce()
+            elevated, elevated_exe = self.backend.foreground_elevated()
+            self.elevated_foreground = (elevated_exe or tr('管理员窗口')) if elevated else ''
             process, fullscreen = self.backend.foreground()
             games = {name.casefold() for name in self.settings.get('game_processes')}
             reason = tr('游戏进程：{p0}', p0=process) if process.casefold() in games else (
@@ -562,6 +569,13 @@ class Engine:
                     self.backend.sync_locks(message['locks'])
                 except OSError:
                     pass
+            modifiers = message.get('modifiers') or []
+            if modifiers and self.settings.get('swap_ctrl_meta', False):
+                modifiers = [{224: 227, 227: 224, 228: 231, 231: 228}.get(c, c) for c in modifiers]
+            try:
+                self.backend.sync_modifiers(modifiers)
+            except OSError:
+                pass
             self.input_epoch += 1
             self.state, self.route_edge = 'receiving', None
             self.send({'type': 'entered'})
@@ -708,6 +722,8 @@ class Engine:
         self.backend.switch_shortcut_enabled = bool(self.available and (self.peer_available or any(self.availability.values())))
         state = dict(state=self.state, game=self.game, manual_game=self.manual_game, auto_reason=self.auto_reason,
                      paused=self.paused, system_blocked=self.system_blocked,
+                     elevated=bool(self.backend and self.backend.is_elevated()),
+                     elevated_foreground=self.elevated_foreground,
                      connected=bool(self.session), peer_name=self.session.peer_name if self.session else '',
                      peer_available=self.peer_available, ready=bool(self.backend and self.backend.ready()),
                      error=self.error or (self.backend.error if self.backend else ''), active_peer=peer_id(self.session),
