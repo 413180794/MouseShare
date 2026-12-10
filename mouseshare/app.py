@@ -61,7 +61,7 @@ from .share_ui import SharePanel
 from .sharing import SharingService
 from .trigger_picker import TriggerPicker
 from .update_ui import UpdateDialog
-from .updater import check_for_update, detect_install_mode
+from .updater import check_for_update, cleanup_after_update, detect_install_mode
 from .ui import (
     ACCENT,
     INK_2,
@@ -162,6 +162,13 @@ class MainWindow(QMainWindow):
                 self.discovery.start()
             except OSError:
                 self.notice(tr('共享端口 24872 被占用。请检查是否运行了另一份 MouseShare。'))
+            threading.Thread(
+                target=cleanup_after_update,
+                args=(self.settings.directory,),
+                kwargs={"current_version": __version__},
+                daemon=True,
+                name="update-cleanup",
+            ).start()
             if self.settings.get('auto_check_updates', True):
                 QTimer.singleShot(4000, lambda: self.check_for_updates(silent=True))
         else:
@@ -515,7 +522,7 @@ class MainWindow(QMainWindow):
         self.elevate_now_button.clicked.connect(self.restart_as_admin)
         elev_row.addWidget(self.elevate_now_button, 0, Qt.AlignmentFlag.AlignLeft)
         elev_row.addWidget(text_label(
-            tr('开启后将在下次启动时通过 UAC 请求管理员权限；关闭不影响普通桌面跨屏。'), 'hint', True), 1)
+            tr('开启后将在下次启动时通过 UAC 请求管理员权限（与开机自启同开时每次登录会弹 UAC）；管理员模式下文件拖放受 UIPI 限制。'), 'hint', True), 1)
         body.addLayout(elev_row)
         if sys.platform != 'win32':
             body.addWidget(text_label(tr('此项仅适用于 Windows 端的高权限游戏窗口。'), 'hint', True))
@@ -1142,7 +1149,7 @@ class MainWindow(QMainWindow):
                     tr('MouseShare 发现新版本 v{p0}', p0=ver),
                     tr('点击查看更新说明并一键下载安装。'),
                 )
-        elif result.status in {"up_to_date", "no_release"}:
+        elif result.status == "up_to_date":
             self.update_status_label.setText(result.message or tr('当前已是最新版本（v{p0}）', p0=__version__))
             self.update_button.setText(tr('检查更新'))
             self.update_button.setProperty("tone", "")
@@ -1150,10 +1157,30 @@ class MainWindow(QMainWindow):
             self.update_button.style().unpolish(self.update_button)
             self.update_button.style().polish(self.update_button)
             self.tray_update_action.setText(tr('检查更新…'))
+        elif result.status == "no_release":
+            if not silent:
+                self.update_status_label.setText(result.message or tr('暂未找到可用的发布版本'))
         elif not silent:
             self.update_status_label.setText(result.message or tr('检查更新失败，请稍后重试。'))
         if self.update_dialog is not None and self.update_dialog.isVisible():
             self.update_dialog.apply_result(result)
+
+    def show_update_notice(self, code: str):
+        messages = {
+            "cancelled": tr('更新已取消，已恢复运行当前版本。'),
+            "rolled_back": tr('更新未能完成，已自动回滚并恢复到原版本。'),
+            "hash_mismatch": tr('更新文件二次 SHA-256 校验未通过，已中止更新并恢复原版本。'),
+            "failed": tr('更新未能完成，已恢复运行当前版本；可稍后重试或前往发布页手动下载。'),
+        }
+        text = messages.get(code)
+        if not text:
+            return
+        self.notice(text)
+        self.update_status_label.setText(text)
+        self.show_normal()
+        if QSystemTrayIcon.isSystemTrayAvailable():
+            self._tray_message_target = "update"
+            self.tray.showMessage(tr('MouseShare · 更新提示'), text)
 
     def closeEvent(self, event):
         if QSystemTrayIcon.isSystemTrayAvailable() and not self.closed:
@@ -1208,6 +1235,8 @@ def main():
                         help='Wait for a previous MouseShare process to exit before starting')
     parser.add_argument('--elevated-attempt', action='store_true',
                         help='Internal guard to prevent repeated UAC prompts')
+    parser.add_argument('--update-notice', choices=('cancelled', 'rolled_back', 'hash_mismatch', 'failed'),
+                        default='', help='Internal status banner shown after an aborted or rolled-back update')
     args = parser.parse_args()
     set_language('system')
     if args.wait_pid:
@@ -1326,5 +1355,7 @@ def main():
         window.show()
         if sys.platform == "darwin" and not args.demo and not window.backend.permissions():
             QTimer.singleShot(0, window.check_permissions)
+    if args.update_notice:
+        QTimer.singleShot(0, lambda code=args.update_notice: window.show_update_notice(code))
     return app.exec()
 

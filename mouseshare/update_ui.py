@@ -171,15 +171,22 @@ class UpdateDialog(QDialog):
             else:
                 self.status_label.setText(tr('当前平台未找到对应安装包，请前往发布页手动下载。'))
                 self.install_button.setEnabled(False)
-        elif result.status in {"up_to_date", "no_release"}:
+        elif result.status == "up_to_date":
             self.heading_label.setText(tr('已是最新版本'))
             self.badge.set_status(tr('已是最新'), "paired")
             self.version_label.setText(tr('当前版本：v{p0}', p0=result.current_version))
             self.notes_view.setPlainText(
                 result.release.notes if result.release and result.release.notes
-                else tr('当前已经是最新正式版本，无需更新。')
+                else tr('当前已经是最新版本，无需更新。')
             )
             self.status_label.setText(result.message or tr('当前已是最新版本（v{p0}）', p0=result.current_version))
+            self.install_button.setEnabled(False)
+        elif result.status == "no_release":
+            self.heading_label.setText(tr('暂未找到可用版本'))
+            self.badge.set_status(tr('暂无版本'), "idle")
+            self.version_label.setText(tr('当前版本：v{p0}', p0=result.current_version))
+            self.notes_view.setPlainText(tr('仓库暂未找到可下载的发布版本，请稍后再试或前往发布页查看。'))
+            self.status_label.setText(result.message or tr('暂未找到可用的发布版本'))
             self.install_button.setEnabled(False)
         else:
             self.heading_label.setText(tr('检查更新失败'))
@@ -239,7 +246,12 @@ class UpdateDialog(QDialog):
                     cancel_event=self._cancel,
                 )
                 self._signals.stage.emit(tr('SHA-256 校验通过，正在准备安装并重启…'))
-                should_quit, message = self._launcher(verified, mode, work_dir)
+                if self._launcher is launch_update:
+                    should_quit, message = self._launcher(
+                        verified, mode, work_dir, expected_sha256=expected,
+                    )
+                else:
+                    should_quit, message = self._launcher(verified, mode, work_dir)
                 self._signals.finished.emit(should_quit, message)
             except UpdateCancelled:
                 self._signals.failed.emit(tr('已取消下载。'))

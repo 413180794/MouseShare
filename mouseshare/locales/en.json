@@ -570,5 +570,17 @@
   "该版本缺少有效的 SHA-256 校验信息，已中止更新": "Valid SHA-256 checksum is missing for this release. Update aborted.",
   "软件更新": "Software updates",
   "高权限游戏与组合键 · Windows": "Elevated games & hotkeys · Windows",
-  "高权限游戏与组合键兼容": "Elevated game & hotkey compatibility"
+  "高权限游戏与组合键兼容": "Elevated game & hotkey compatibility",
+  "MouseShare · 更新提示": "MouseShare · Update notice",
+  "下载文件 SHA-256 二次校验失败，已中止更新": "Secondary SHA-256 verification failed. Update aborted.",
+  "仓库暂未找到可下载的发布版本，请稍后再试或前往发布页查看。": "No downloadable release was found yet. Please try again later or visit the Releases page.",
+  "开启后将在下次启动时通过 UAC 请求管理员权限（与开机自启同开时每次登录会弹 UAC）；管理员模式下文件拖放受 UIPI 限制。": "Requests UAC elevation on next launch (prompts at each login if Launch at Login is also enabled). Drag-and-drop from Explorer is restricted by UIPI while elevated.",
+  "当前已经是最新版本，无需更新。": "You are already running the latest version.",
+  "暂无版本": "No release",
+  "暂未找到可用版本": "No release found",
+  "暂未找到可用的发布版本": "No published release found yet",
+  "更新已取消，已恢复运行当前版本。": "Update cancelled. Restored the current version.",
+  "更新文件二次 SHA-256 校验未通过，已中止更新并恢复原版本。": "Secondary SHA-256 check failed before install. Update aborted and previous version restored.",
+  "更新未能完成，已恢复运行当前版本；可稍后重试或前往发布页手动下载。": "Update could not complete. Previous version restored; try again later or download manually.",
+  "更新未能完成，已自动回滚并恢复到原版本。": "Update failed partway and rolled back to the previous version."
 }

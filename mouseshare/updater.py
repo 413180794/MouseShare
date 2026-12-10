@@ -23,7 +23,9 @@ from .i18n import tr
 
 REPO = "413180794/MouseShare"
 LATEST_RELEASE_API = f"https://api.github.com/repos/{REPO}/releases/latest"
+RELEASES_LIST_API = f"https://api.github.com/repos/{REPO}/releases?per_page=20"
 LATEST_RELEASE_WEB = f"https://github.com/{REPO}/releases/latest"
+RELEASES_ATOM_FEED = f"https://github.com/{REPO}/releases.atom"
 RELEASES_PAGE = f"https://github.com/{REPO}/releases"
 CHECKSUM_ASSET = "SHA256SUMS.txt"
 
@@ -31,7 +33,9 @@ _SEMVER_RE = re.compile(
     r"^v?(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$"
 )
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
-_TAG_URL_RE = re.compile(r"/releases/tag/([^/?#]+)$")
+_TAG_URL_RE = re.compile(r"/releases/tag/([^/?#\"'<>]+)")
+# PowerShell treats ASCII single quote and four Unicode curly/low single quotes as quote delimiters.
+_PS_SINGLE_QUOTES = ("'", "\u2018", "\u2019", "\u201a", "\u201b")
 
 
 class UpdateError(OSError):
@@ -60,6 +64,7 @@ class ReleaseInfo:
     published_at: str
     assets: tuple[ReleaseAsset, ...]
     checksums_url: str = ""
+    prerelease: bool = False
 
 
 @dataclasses.dataclass(frozen=True)
@@ -168,12 +173,13 @@ def expected_asset_names(version: str, mode: InstallMode) -> list[str]:
     return []
 
 
-def select_asset(assets: tuple[ReleaseAsset, ...] | list[ReleaseAsset], version: str, mode: InstallMode) -> ReleaseAsset | None:
+def select_asset(
+    assets: tuple[ReleaseAsset, ...] | list[ReleaseAsset], version: str, mode: InstallMode,
+) -> ReleaseAsset | None:
     by_name = {asset.name: asset for asset in assets}
     for candidate in expected_asset_names(version, mode):
         if candidate in by_name:
             return by_name[candidate]
-    # Fallback matching when filename version suffix differs slightly
     if mode.platform_name == "win32":
         suffix = "-Setup.exe" if mode.kind == "windows_installer" else "-portable.zip"
         for asset in assets:
@@ -231,6 +237,25 @@ def resolve_expected_sha256(asset: ReleaseAsset, sums_text: str = "") -> str:
     return expected
 
 
+def file_sha256(path: Path) -> str:
+    hasher = hashlib.sha256()
+    with path.open("rb") as stream:
+        while chunk := stream.read(65536):
+            hasher.update(chunk)
+    return hasher.hexdigest()
+
+
+def directory_file_hashes(root: Path) -> dict[str, str]:
+    """Return {posix_relative_path: sha256_hex} for every file under `root`."""
+    hashes: dict[str, str] = {}
+    base = root.resolve()
+    for item in sorted(base.rglob("*")):
+        if item.is_file():
+            rel = item.relative_to(base).as_posix()
+            hashes[rel] = file_sha256(item)
+    return hashes
+
+
 def _require_https(url: str) -> str:
     parsed = urllib.parse.urlparse(str(url or ""))
     if parsed.scheme != "https" or not parsed.netloc:
@@ -245,16 +270,19 @@ def _headers(accept: str = "application/vnd.github+json") -> dict[str, str]:
     }
 
 
-def _release_from_api_payload(payload: dict) -> ReleaseInfo | None:
+def _release_from_api_payload(payload: dict, *, allow_prerelease: bool = False) -> ReleaseInfo | None:
     if not isinstance(payload, dict):
         raise UpdateError(tr('无法解析更新信息'))
-    if payload.get("draft") or payload.get("prerelease"):
+    if payload.get("draft"):
+        return None
+    is_pre = bool(payload.get("prerelease"))
+    if is_pre and not allow_prerelease:
         return None
     tag = str(payload.get("tag_name") or "").strip()
     if not tag:
         raise UpdateError(tr('无法解析更新版本号'))
     version = normalize_version(tag)
-    parse_version(version)  # validate semver
+    parse_version(version)
     assets: list[ReleaseAsset] = []
     checksums_url = ""
     for item in payload.get("assets") or []:
@@ -284,18 +312,40 @@ def _release_from_api_payload(payload: dict) -> ReleaseInfo | None:
         published_at=str(payload.get("published_at") or "").strip(),
         assets=tuple(assets),
         checksums_url=checksums_url,
+        prerelease=is_pre,
     )
 
 
-def _fetch_release_via_web_fallback(opener, timeout: float) -> ReleaseInfo | None:
-    """Rate-limit fallback: follow github.com/.../releases/latest redirect + SHA256SUMS.txt."""
-    req = urllib.request.Request(LATEST_RELEASE_WEB, headers=_headers("text/html"))
-    with opener.open(req, timeout=timeout) as resp:
-        final_url = resp.geturl()
-    match = _TAG_URL_RE.search(urllib.parse.urlparse(final_url).path)
-    if not match:
+def _select_latest_from_list(items: list) -> ReleaseInfo | None:
+    """Pick the newest non-draft release from `/releases`; prefer formal over prerelease."""
+    formal: list[ReleaseInfo] = []
+    any_non_draft: list[ReleaseInfo] = []
+    for item in items:
+        try:
+            rel = _release_from_api_payload(item, allow_prerelease=True)
+        except (UpdateError, ValueError):
+            continue
+        if rel is None:
+            continue
+        any_non_draft.append(rel)
+        if not rel.prerelease:
+            formal.append(rel)
+    pool = formal or any_non_draft
+    if not pool:
         return None
-    tag = urllib.parse.unquote(match.group(1))
+    return max(pool, key=lambda r: parse_version(r.version))
+
+
+def _fetch_release_from_list_api(opener, timeout: float) -> ReleaseInfo | None:
+    req = urllib.request.Request(RELEASES_LIST_API, headers=_headers())
+    with opener.open(req, timeout=timeout) as resp:
+        payload = json.loads(resp.read(2097152).decode("utf-8"))
+    if not isinstance(payload, list):
+        raise UpdateError(tr('无法解析更新信息'))
+    return _select_latest_from_list(payload)
+
+
+def _build_release_from_tag_and_sums(opener, tag: str, timeout: float) -> ReleaseInfo:
     version = normalize_version(tag)
     parse_version(version)
     base_dl = f"https://github.com/{REPO}/releases/download/{urllib.parse.quote(tag, safe='')}"
@@ -320,6 +370,33 @@ def _fetch_release_via_web_fallback(opener, timeout: float) -> ReleaseInfo | Non
     )
 
 
+def _fetch_release_via_web_fallback(opener, timeout: float) -> ReleaseInfo | None:
+    """Rate-limit fallback: follow /releases/latest redirect, else read /releases.atom."""
+    req = urllib.request.Request(LATEST_RELEASE_WEB, headers=_headers("text/html"))
+    with opener.open(req, timeout=timeout) as resp:
+        final_url = resp.geturl()
+    match = _TAG_URL_RE.search(urllib.parse.urlparse(final_url).path)
+    if match:
+        return _build_release_from_tag_and_sums(opener, urllib.parse.unquote(match.group(1)), timeout)
+    # No formal "latest" release yet: inspect releases.atom for the newest non-draft tag.
+    atom_req = urllib.request.Request(RELEASES_ATOM_FEED, headers=_headers("application/atom+xml"))
+    with opener.open(atom_req, timeout=timeout) as resp:
+        atom_text = resp.read(524288).decode("utf-8", errors="replace")
+    candidates: list[str] = []
+    for raw_tag in _TAG_URL_RE.findall(atom_text):
+        tag = urllib.parse.unquote(raw_tag)
+        try:
+            parse_version(normalize_version(tag))
+        except ValueError:
+            continue
+        if tag not in candidates:
+            candidates.append(tag)
+    if not candidates:
+        return None
+    best_tag = max(candidates, key=lambda t: parse_version(normalize_version(t)))
+    return _build_release_from_tag_and_sums(opener, best_tag, timeout)
+
+
 def check_for_update(
     *,
     current_version: str = __version__,
@@ -327,7 +404,12 @@ def check_for_update(
     timeout: float = 12.0,
     opener=None,
 ) -> UpdateCheckResult:
-    """Check GitHub formal Releases for a newer version of MouseShare."""
+    """Check GitHub Releases for a newer version of MouseShare.
+
+    Queries `/releases/latest` first; if 404 (e.g. only pre-releases exist), falls back
+    to `/releases` and selects the newest non-draft release; on API rate-limit (403/429),
+    falls back to web redirect / Atom feed + SHA256SUMS.txt.
+    """
     mode = install_mode or detect_install_mode()
     url_opener = opener or urllib.request.build_opener()
     release: ReleaseInfo | None = None
@@ -339,13 +421,16 @@ def check_for_update(
             release = _release_from_api_payload(payload)
         except urllib.error.HTTPError as exc:
             if exc.code == 404:
-                return UpdateCheckResult(
-                    status="no_release",
-                    current_version=current_version,
-                    install_mode=mode,
-                    message=tr('当前已是最新版本（仓库尚未发布正式版 Release）'),
-                )
-            if exc.code in {403, 429}:
+                try:
+                    release = _fetch_release_from_list_api(url_opener, timeout)
+                except urllib.error.HTTPError as list_exc:
+                    if list_exc.code in {403, 429}:
+                        release = _fetch_release_via_web_fallback(url_opener, timeout)
+                    elif list_exc.code == 404:
+                        release = None
+                    else:
+                        raise
+            elif exc.code in {403, 429}:
                 release = _fetch_release_via_web_fallback(url_opener, timeout)
             else:
                 raise
@@ -362,7 +447,7 @@ def check_for_update(
             status="no_release",
             current_version=current_version,
             install_mode=mode,
-            message=tr('当前已是最新版本（仓库尚未发布正式版 Release）'),
+            message=tr('暂未找到可用的发布版本'),
         )
 
     asset = select_asset(release.assets, release.version, mode)
@@ -455,7 +540,6 @@ def _safe_extract_zip(zip_path: Path, dest_dir: Path) -> None:
             member = info.filename.replace("\\", "/")
             if not member or member.startswith("/") or ".." in Path(member).parts:
                 raise UpdateError(tr('更新压缩包路径异常，已中止更新'))
-            # Reject Unix symlinks packed into zip archives
             if ((info.external_attr >> 16) & 0o170000) == 0o120000:
                 raise UpdateError(tr('更新压缩包包含不支持的符号链接，已中止更新'))
             target = (root / member).resolve()
@@ -507,100 +591,268 @@ def stage_linux_tarball(tar_path: Path, stage_dir: Path) -> Path:
 
 
 def _ps_quote(value: str | Path) -> str:
-    return "'" + str(value).replace("'", "''") + "'"
+    """Escape ASCII and Unicode single-quote delimiters recognized by PowerShell."""
+    text = str(value)
+    for quote in _PS_SINGLE_QUOTES:
+        text = text.replace(quote, quote + quote)
+    return "'" + text + "'"
 
 
-def build_windows_portable_script(
+# Static PowerShell sidecar script: ZERO string interpolation of paths or user values.
+# All parameters arrive via UTF-8 JSON file verified against immutable CLI -ParamsSha256,
+# and the downloaded package + every staged portable file are re-hashed right before use.
+WINDOWS_SIDECAR_SCRIPT = """param(
+  [Parameter(Mandatory=$true)][string]$ParamsFile,
+  [Parameter(Mandatory=$true)][string]$ParamsSha256,
+  [Parameter(Mandatory=$true)][string]$ExpectedSha256
+)
+$ErrorActionPreference = 'Stop'
+
+function Get-Sha256Hex([string]$FilePath) {
+  return (Get-FileHash -LiteralPath $FilePath -Algorithm SHA256).Hash.ToLowerInvariant()
+}
+
+function Write-UpdateLog([string]$LogPath, [string]$Message) {
+  if (-not $LogPath) { return }
+  try {
+    $stamp = Get-Date -Format 'yyyy-MM-dd HH:mm:ss'
+    Add-Content -LiteralPath $LogPath -Value ($stamp + ' ' + $Message) -Encoding UTF8
+  } catch {}
+}
+
+function Remove-PathWithRetry([string]$Target, [string]$StaleDir, [string]$LeafName) {
+  if (-not (Test-Path -LiteralPath $Target)) { return }
+  for ($attempt = 0; $attempt -lt 10; $attempt++) {
+    try {
+      Remove-Item -LiteralPath $Target -Recurse -Force -ErrorAction Stop
+      return
+    } catch {
+      Start-Sleep -Milliseconds 200
+    }
+  }
+  if (Test-Path -LiteralPath $Target) {
+    try {
+      New-Item -ItemType Directory -Path $StaleDir -Force | Out-Null
+      Move-Item -LiteralPath $Target -Destination (Join-Path $StaleDir $LeafName) -Force -ErrorAction Stop
+    } catch {}
+  }
+}
+
+function Restore-BackupItems([string]$AppDir, [string]$BackupDir, [string]$StaleDir, [string[]]$Copied, [string[]]$Moved) {
+  $toClean = @()
+  foreach ($n in $Copied) { if ($toClean -notcontains $n) { $toClean += $n } }
+  foreach ($n in $Moved) { if ($toClean -notcontains $n) { $toClean += $n } }
+  foreach ($name in $toClean) {
+    Remove-PathWithRetry (Join-Path $AppDir $name) $StaleDir $name
+  }
+  foreach ($name in $Moved) {
+    $bak = Join-Path $BackupDir $name
+    $dst = Join-Path $AppDir $name
+    if (Test-Path -LiteralPath $bak) {
+      for ($attempt = 0; $attempt -lt 10; $attempt++) {
+        try {
+          Move-Item -LiteralPath $bak -Destination $dst -Force -ErrorAction Stop
+          break
+        } catch {
+          Start-Sleep -Milliseconds 200
+        }
+      }
+    }
+  }
+  Remove-Item -LiteralPath $BackupDir -Recurse -Force -ErrorAction SilentlyContinue
+}
+
+function Start-MouseShare([string]$ExePath, [string]$NoticeCode) {
+  if (-not (Test-Path -LiteralPath $ExePath)) { return $false }
+  try {
+    if ($NoticeCode) {
+      Start-Process -FilePath $ExePath -ArgumentList @('--update-notice', $NoticeCode) -ErrorAction Stop | Out-Null
+    } else {
+      Start-Process -FilePath $ExePath -ErrorAction Stop | Out-Null
+    }
+    return $true
+  } catch {
+    return $false
+  }
+}
+
+if (-not (Test-Path -LiteralPath $ParamsFile)) { exit 2 }
+if ((Get-Sha256Hex $ParamsFile) -ne $ParamsSha256.ToLowerInvariant()) { exit 3 }
+
+$cfg = Get-Content -LiteralPath $ParamsFile -Raw -Encoding UTF8 | ConvertFrom-Json
+$parentPid = [int]$cfg.parent_pid
+$mode = [string]$cfg.mode
+$appDir = [string]$cfg.app_dir
+$packagePath = [string]$cfg.package_path
+$logPath = [string]$cfg.log_path
+$statusFile = [string]$cfg.status_file
+$relaunchExe = Join-Path $appDir 'MouseShare.exe'
+$status = 'failed'
+$backupDir = Join-Path $appDir ('.mouseshare_update_backup_' + $parentPid)
+$staleDir = Join-Path $appDir ('.mouseshare_update_stale_' + $parentPid)
+$moved = @()
+$copied = @()
+
+Write-UpdateLog $logPath ('Sidecar started mode=' + $mode + ' parentPid=' + $parentPid)
+
+for ($i = 0; $i -lt 120; $i++) {
+  if (-not (Get-Process -Id $parentPid -ErrorAction SilentlyContinue)) { break }
+  Start-Sleep -Milliseconds 250
+}
+Start-Sleep -Milliseconds 300
+
+try {
+  # Re-verify downloaded package SHA-256 right before execution (closes elevated TOCTOU window).
+  if (-not (Test-Path -LiteralPath $packagePath)) {
+    throw 'Downloaded update package is missing'
+  }
+  $actualPkgHash = Get-Sha256Hex $packagePath
+  if ($actualPkgHash -ne $ExpectedSha256.ToLowerInvariant()) {
+    Write-UpdateLog $logPath ('Package SHA-256 mismatch: expected=' + $ExpectedSha256 + ' actual=' + $actualPkgHash)
+    $status = 'hash_mismatch'
+  } elseif ($mode -eq 'windows_installer') {
+    $dirArg = '/DIR="' + $appDir + '"'
+    $setupArgs = @('/SILENT', '/CLOSEAPPLICATIONS', '/NORESTART', '/SP-', $dirArg)
+    try {
+      $proc = Start-Process -FilePath $packagePath -ArgumentList $setupArgs -Wait -PassThru -ErrorAction Stop
+      if ($proc.ExitCode -eq 0) {
+        $status = 'ok'
+      } elseif ($proc.ExitCode -eq 2 -or $proc.ExitCode -eq 5) {
+        $status = 'cancelled'
+      } else {
+        Write-UpdateLog $logPath ('Setup exited with code ' + $proc.ExitCode)
+        $status = 'failed'
+      }
+    } catch {
+      $win32Code = 0
+      if ($_.Exception -and ($_.Exception.PSObject.Properties.Name -contains 'NativeErrorCode')) {
+        $win32Code = [int]$_.Exception.NativeErrorCode
+      } elseif ($_.Exception -and $_.Exception.InnerException -and ($_.Exception.InnerException.PSObject.Properties.Name -contains 'NativeErrorCode')) {
+        $win32Code = [int]$_.Exception.InnerException.NativeErrorCode
+      }
+      if ($win32Code -eq 1223 -or ($_.Exception.Message -match 'canceled by the user|被用户取消')) {
+        Write-UpdateLog $logPath 'Installer UAC prompt cancelled by user'
+        $status = 'cancelled'
+      } else {
+        Write-UpdateLog $logPath ('Installer error: ' + $_.Exception.Message)
+        $status = 'failed'
+      }
+    }
+  } elseif ($mode -eq 'windows_portable') {
+    $payloadDir = [string]$cfg.payload_dir
+    $stageRoot = [string]$cfg.stage_root
+    $fileHashes = $cfg.file_hashes
+    $manifestProps = @($fileHashes.PSObject.Properties)
+    $actualFiles = @(Get-ChildItem -LiteralPath $payloadDir -File -Recurse -Force)
+    $hashOk = ($actualFiles.Count -eq $manifestProps.Count)
+    if ($hashOk) {
+      foreach ($prop in $manifestProps) {
+        $relPath = $prop.Name -replace '/', [IO.Path]::DirectorySeparatorChar
+        $fullPath = Join-Path $payloadDir $relPath
+        if (-not (Test-Path -LiteralPath $fullPath)) { $hashOk = $false; break }
+        if ((Get-Sha256Hex $fullPath) -ne ([string]$prop.Value).ToLowerInvariant()) { $hashOk = $false; break }
+      }
+    }
+    if (-not $hashOk) {
+      Write-UpdateLog $logPath 'Staged portable file manifest SHA-256 verification failed'
+      $status = 'hash_mismatch'
+    } else {
+      try {
+        New-Item -ItemType Directory -Path $backupDir -Force | Out-Null
+        $items = @(Get-ChildItem -LiteralPath $payloadDir -Force)
+        foreach ($item in $items) {
+          $dest = Join-Path $appDir $item.Name
+          if (Test-Path -LiteralPath $dest) {
+            $ok = $false
+            for ($try = 0; $try -lt 20; $try++) {
+              try {
+                Move-Item -LiteralPath $dest -Destination (Join-Path $backupDir $item.Name) -Force -ErrorAction Stop
+                $moved += $item.Name
+                $ok = $true
+                break
+              } catch {
+                Start-Sleep -Milliseconds 300
+              }
+            }
+            if (-not $ok) { throw ('Cannot replace locked path: ' + $dest) }
+          }
+        }
+        foreach ($item in $items) {
+          $copied += $item.Name
+          Copy-Item -LiteralPath $item.FullName -Destination (Join-Path $appDir $item.Name) -Recurse -Force -ErrorAction Stop
+        }
+        $status = 'ok'
+      } catch {
+        Write-UpdateLog $logPath ('Portable replace failed, rolling back: ' + $_.Exception.Message)
+        Restore-BackupItems $appDir $backupDir $staleDir $copied $moved
+        if ($moved.Count -gt 0) { $status = 'rolled_back' } else { $status = 'failed' }
+      }
+    }
+    if ($stageRoot) {
+      Remove-Item -LiteralPath $stageRoot -Recurse -Force -ErrorAction SilentlyContinue
+    }
+  }
+} catch {
+  Write-UpdateLog $logPath ('Sidecar unexpected error: ' + $_.Exception.Message)
+  if ($moved.Count -gt 0) {
+    Restore-BackupItems $appDir $backupDir $staleDir $copied $moved
+    $status = 'rolled_back'
+  }
+} finally {
+  if ($statusFile) {
+    try { Set-Content -LiteralPath $statusFile -Value $status -Encoding UTF8 } catch {}
+  }
+  Write-UpdateLog $logPath ('Sidecar finishing status=' + $status)
+  if ($status -eq 'ok') {
+    $launched = Start-MouseShare $relaunchExe ''
+    if (-not $launched -and $mode -eq 'windows_portable' -and $moved.Count -gt 0) {
+      Write-UpdateLog $logPath 'New portable MouseShare.exe failed to launch; rolling back to backup'
+      Restore-BackupItems $appDir $backupDir $staleDir $copied $moved
+      $status = 'rolled_back'
+      if ($statusFile) {
+        try { Set-Content -LiteralPath $statusFile -Value $status -Encoding UTF8 } catch {}
+      }
+      Start-MouseShare $relaunchExe 'rolled_back' | Out-Null
+    }
+  } else {
+    Start-MouseShare $relaunchExe $status | Out-Null
+  }
+}
+"""
+
+
+def write_windows_sidecar(
     *,
-    parent_pid: int,
-    payload_dir: Path,
-    app_dir: Path,
-    stage_root: Path,
-) -> str:
-    """Build a PowerShell sidecar script that waits, renames/backs up, replaces, and restarts."""
-    return "\n".join([
-        "$ErrorActionPreference = 'Stop'",
-        f"$parentPid = {int(parent_pid)}",
-        f"$payloadDir = {_ps_quote(payload_dir)}",
-        f"$appDir = {_ps_quote(app_dir)}",
-        f"$stageRoot = {_ps_quote(stage_root)}",
-        "$backupDir = Join-Path $appDir ('.mouseshare_update_backup_' + $parentPid)",
-        "for ($i = 0; $i -lt 120; $i++) {",
-        "  if (-not (Get-Process -Id $parentPid -ErrorAction SilentlyContinue)) { break }",
-        "  Start-Sleep -Milliseconds 250",
-        "}",
-        "Start-Sleep -Milliseconds 300",
-        "$items = Get-ChildItem -LiteralPath $payloadDir -Force",
-        "New-Item -ItemType Directory -Path $backupDir -Force | Out-Null",
-        "$moved = @()",
-        "try {",
-        "  foreach ($item in $items) {",
-        "    $dest = Join-Path $appDir $item.Name",
-        "    if (Test-Path -LiteralPath $dest) {",
-        "      $ok = $false",
-        "      for ($try = 0; $try -lt 20; $try++) {",
-        "        try {",
-        "          Move-Item -LiteralPath $dest -Destination (Join-Path $backupDir $item.Name) -Force",
-        "          $moved += $item.Name",
-        "          $ok = $true",
-        "          break",
-        "        } catch {",
-        "          Start-Sleep -Milliseconds 300",
-        "        }",
-        "      }",
-        "      if (-not $ok) { throw ('Cannot replace locked path: ' + $dest) }",
-        "    }",
-        "  }",
-        "  foreach ($item in $items) {",
-        "    Copy-Item -LiteralPath $item.FullName -Destination (Join-Path $appDir $item.Name) -Recurse -Force",
-        "  }",
-        "} catch {",
-        "  foreach ($name in $moved) {",
-        "    $cur = Join-Path $appDir $name",
-        "    if (Test-Path -LiteralPath $cur) { Remove-Item -LiteralPath $cur -Recurse -Force -ErrorAction SilentlyContinue }",
-        "    $bak = Join-Path $backupDir $name",
-        "    if (Test-Path -LiteralPath $bak) { Move-Item -LiteralPath $bak -Destination $cur -Force -ErrorAction SilentlyContinue }",
-        "  }",
-        "  $oldExe = Join-Path $appDir 'MouseShare.exe'",
-        "  if (Test-Path -LiteralPath $oldExe) { Start-Process -FilePath $oldExe }",
-        "  exit 1",
-        "}",
-        "Remove-Item -LiteralPath $backupDir -Recurse -Force -ErrorAction SilentlyContinue",
-        "$newExe = Join-Path $appDir 'MouseShare.exe'",
-        "if (Test-Path -LiteralPath $newExe) {",
-        "  Start-Process -FilePath $newExe",
-        "}",
-        "Remove-Item -LiteralPath $stageRoot -Recurse -Force -ErrorAction SilentlyContinue",
-        "",
-    ])
-
-
-def build_windows_installer_script(
-    *,
-    parent_pid: int,
-    installer_exe: Path,
-    app_dir: Path,
-) -> str:
-    """Build a PowerShell sidecar script that waits for exit, runs Inno Setup, and relaunches."""
-    return "\n".join([
-        "$ErrorActionPreference = 'Stop'",
-        f"$parentPid = {int(parent_pid)}",
-        f"$setupExe = {_ps_quote(installer_exe)}",
-        f"$appDir = {_ps_quote(app_dir)}",
-        "for ($i = 0; $i -lt 120; $i++) {",
-        "  if (-not (Get-Process -Id $parentPid -ErrorAction SilentlyContinue)) { break }",
-        "  Start-Sleep -Milliseconds 250",
-        "}",
-        "Start-Sleep -Milliseconds 300",
-        "$dirArg = '/DIR=\"' + $appDir + '\"'",
-        "$args = @('/SILENT', '/CLOSEAPPLICATIONS', '/NORESTART', '/SP-', $dirArg)",
-        "$proc = Start-Process -FilePath $setupExe -ArgumentList $args -Wait -PassThru",
-        "$exe = Join-Path $appDir 'MouseShare.exe'",
-        "if (Test-Path -LiteralPath $exe) {",
-        "  Start-Process -FilePath $exe",
-        "}",
-        "",
-    ])
+    work_dir: Path,
+    params: dict,
+    expected_sha256: str,
+) -> tuple[Path, Path, list[str]]:
+    """Write static `apply_update.ps1` + JSON `update_params.json` and return PowerShell argv."""
+    work_dir.mkdir(parents=True, exist_ok=True)
+    script_path = work_dir / "apply_update.ps1"
+    params_path = work_dir / "update_params.json"
+    script_path.write_text(WINDOWS_SIDECAR_SCRIPT, encoding="utf-8-sig", newline="\r\n")
+    params_bytes = json.dumps(params, ensure_ascii=False, indent=2).encode("utf-8")
+    params_path.write_bytes(params_bytes)
+    params_sha = hashlib.sha256(params_bytes).hexdigest()
+    cmd = [
+        "powershell.exe",
+        "-NoProfile",
+        "-NonInteractive",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-WindowStyle",
+        "Hidden",
+        "-File",
+        str(script_path),
+        "-ParamsFile",
+        str(params_path),
+        "-ParamsSha256",
+        params_sha,
+        "-ExpectedSha256",
+        expected_sha256.strip().lower(),
+    ]
+    return script_path, params_path, cmd
 
 
 def build_posix_portable_script(
@@ -628,11 +880,40 @@ def build_posix_portable_script(
     ])
 
 
+def cleanup_after_update(
+    data_dir: Path,
+    *,
+    current_version: str = __version__,
+    install_mode: InstallMode | None = None,
+) -> None:
+    """Remove leftover portable backups after a successful launch and prune old update downloads."""
+    mode = install_mode or detect_install_mode()
+    if mode.frozen and mode.platform_name == "win32":
+        for pattern in (".mouseshare_update_backup_*", ".mouseshare_update_stale_*"):
+            for entry in mode.app_dir.glob(pattern):
+                shutil.rmtree(entry, ignore_errors=True)
+    updates_root = Path(data_dir) / "updates"
+    if updates_root.is_dir():
+        try:
+            current_parsed = parse_version(current_version)
+        except ValueError:
+            return
+        for entry in updates_root.iterdir():
+            if not entry.is_dir():
+                continue
+            try:
+                if parse_version(entry.name) <= current_parsed:
+                    shutil.rmtree(entry, ignore_errors=True)
+            except ValueError:
+                continue
+
+
 def launch_update(
     verified_file: Path,
     mode: InstallMode,
     work_dir: Path,
     *,
+    expected_sha256: str | None = None,
     parent_pid: int | None = None,
     spawn=None,
 ) -> tuple[bool, str]:
@@ -647,44 +928,51 @@ def launch_update(
         return False, tr('已下载并通过 SHA-256 校验：{p0}（源码运行模式不自动覆盖文件）', p0=str(verified_file))
 
     work_dir.mkdir(parents=True, exist_ok=True)
+    actual_sha = file_sha256(verified_file)
+    if expected_sha256 is not None:
+        expected = expected_sha256.strip().lower()
+        if not _SHA256_RE.match(expected) or not hmac.compare_digest(actual_sha, expected):
+            raise UpdateError(tr('下载文件 SHA-256 二次校验失败，已中止更新'))
+    else:
+        expected = actual_sha
+
     if mode.platform_name == "win32":
         creationflags = (
             getattr(subprocess, "CREATE_NO_WINDOW", 0)
             | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
         )
         if mode.kind == "windows_installer" and verified_file.suffix.lower() == ".exe":
-            script_path = work_dir / "apply_update.ps1"
-            script = build_windows_installer_script(
-                parent_pid=pid, installer_exe=verified_file, app_dir=mode.app_dir,
+            params = {
+                "parent_pid": pid,
+                "mode": "windows_installer",
+                "app_dir": str(mode.app_dir),
+                "package_path": str(verified_file),
+                "log_path": str(work_dir / "update.log"),
+                "status_file": str(work_dir / "update.status"),
+            }
+            _, _, cmd = write_windows_sidecar(
+                work_dir=work_dir, params=params, expected_sha256=expected,
             )
-            script_path.write_text(script, encoding="utf-8-sig", newline="\r\n")
-            runner(
-                [
-                    "powershell.exe", "-NoProfile", "-NonInteractive",
-                    "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden",
-                    "-File", str(script_path),
-                ],
-                close_fds=True,
-                creationflags=creationflags,
-            )
+            runner(cmd, close_fds=True, creationflags=creationflags)
             return True, tr('校验通过，正在启动安装程序并重启 MouseShare…')
         if verified_file.suffix.lower() == ".zip":
             stage_root = work_dir / "staged"
             payload_dir = stage_portable_zip(verified_file, stage_root)
-            script_path = work_dir / "apply_update.ps1"
-            script = build_windows_portable_script(
-                parent_pid=pid, payload_dir=payload_dir, app_dir=mode.app_dir, stage_root=stage_root,
+            params = {
+                "parent_pid": pid,
+                "mode": "windows_portable",
+                "app_dir": str(mode.app_dir),
+                "package_path": str(verified_file),
+                "payload_dir": str(payload_dir),
+                "stage_root": str(stage_root),
+                "file_hashes": directory_file_hashes(payload_dir),
+                "log_path": str(work_dir / "update.log"),
+                "status_file": str(work_dir / "update.status"),
+            }
+            _, _, cmd = write_windows_sidecar(
+                work_dir=work_dir, params=params, expected_sha256=expected,
             )
-            script_path.write_text(script, encoding="utf-8-sig", newline="\r\n")
-            runner(
-                [
-                    "powershell.exe", "-NoProfile", "-NonInteractive",
-                    "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden",
-                    "-File", str(script_path),
-                ],
-                close_fds=True,
-                creationflags=creationflags,
-            )
+            runner(cmd, close_fds=True, creationflags=creationflags)
             return True, tr('校验通过，正在替换文件并重启 MouseShare…')
         raise UpdateError(tr('不支持的 Windows 更新包格式：{p0}', p0=verified_file.name))
 

@@ -1,4 +1,4 @@
-"""Cross-platform tests for GitHub Release updater, SHA-256 verification, sidecar scripts, and UI."""
+"""Cross-platform tests for GitHub Release updater, S1-S5 hardening, sidecar scripts, and UI."""
 import hashlib
 import io
 import json
@@ -20,17 +20,23 @@ from mouseshare.security import Identity
 from mouseshare.ui import apply_theme
 from mouseshare.update_ui import UpdateDialog
 from mouseshare.updater import (
+    LATEST_RELEASE_API,
+    LATEST_RELEASE_WEB,
+    RELEASES_ATOM_FEED,
+    RELEASES_LIST_API,
+    WINDOWS_SIDECAR_SCRIPT,
     InstallMode,
     ReleaseAsset,
     ReleaseInfo,
     UpdateCancelled,
     UpdateCheckResult,
     UpdateError,
-    build_windows_installer_script,
-    build_windows_portable_script,
+    _ps_quote,
     check_for_update,
+    cleanup_after_update,
     detect_install_mode,
     download_and_verify,
+    file_sha256,
     is_newer,
     launch_update,
     parse_sha256sums,
@@ -39,6 +45,8 @@ from mouseshare.updater import (
     select_asset,
     stage_portable_zip,
 )
+
+ROOT = Path(__file__).resolve().parents[1]
 
 
 class _FakeResponse(io.BytesIO):
@@ -86,7 +94,6 @@ def test_version_parsing_and_comparison():
 
 
 def test_detect_install_mode_and_asset_selection(tmp_path):
-    # Windows installed (unins000.exe exists) -> Setup.exe
     inst_dir = tmp_path / "installed"
     inst_dir.mkdir()
     (inst_dir / "MouseShare.exe").write_bytes(b"exe")
@@ -96,7 +103,6 @@ def test_detect_install_mode_and_asset_selection(tmp_path):
     )
     assert win_inst.kind == "windows_installer"
 
-    # Windows portable (no unins000.exe) -> portable.zip
     port_dir = tmp_path / "portable"
     port_dir.mkdir()
     (port_dir / "MouseShare.exe").write_bytes(b"exe")
@@ -128,69 +134,98 @@ def test_detect_install_mode_and_asset_selection(tmp_path):
     assert select_asset(assets, "0.8.0", linux_port).name == "MouseShare-0.8.0-Linux-x64.tar.gz"
 
 
-def test_check_for_update_states_and_rate_limit_fallback(tmp_path):
+def test_s1_check_for_update_formal_releases_list_fallback_and_atom_fallback(tmp_path):
     win_port = InstallMode("win32", "x64", "windows_portable", tmp_path, tmp_path / "MouseShare.exe", True)
     digest = "a" * 64
-    payload = {
-        "tag_name": "v0.8.0",
-        "name": "MouseShare v0.8.0",
-        "body": "- 修复游戏内 Alt+E / Alt+F 组合键\n- 新增检查更新",
-        "html_url": "https://github.com/413180794/MouseShare/releases/tag/v0.8.0",
-        "published_at": "2026-12-10T00:00:00Z",
-        "draft": False,
-        "prerelease": False,
-        "assets": [
-            {
-                "name": "MouseShare-0.8.0-Windows-x64-portable.zip",
-                "browser_download_url": "https://github.com/413180794/MouseShare/releases/download/v0.8.0/MouseShare-0.8.0-Windows-x64-portable.zip",
-                "size": 12345,
-                "digest": f"sha256:{digest}",
-            },
-            {
-                "name": "SHA256SUMS.txt",
-                "browser_download_url": "https://github.com/413180794/MouseShare/releases/download/v0.8.0/SHA256SUMS.txt",
-                "size": 120,
-            },
-        ],
-    }
-    opener = _FakeOpener({
-        "https://api.github.com/repos/413180794/MouseShare/releases/latest":
-            lambda u: _FakeResponse(json.dumps(payload).encode("utf-8"), url=u),
-    })
+    def release_item(tag, *, draft=False, prerelease=False):
+        return {
+            "tag_name": tag,
+            "name": f"MouseShare {tag}",
+            "body": f"- Notes for {tag}",
+            "html_url": f"https://github.com/413180794/MouseShare/releases/tag/{tag}",
+            "published_at": "2026-12-10T00:00:00Z",
+            "draft": draft,
+            "prerelease": prerelease,
+            "assets": [
+                {
+                    "name": f"MouseShare-{tag.lstrip('v')}-Windows-x64-portable.zip",
+                    "browser_download_url": f"https://github.com/413180794/MouseShare/releases/download/{tag}/MouseShare-{tag.lstrip('v')}-Windows-x64-portable.zip",
+                    "size": 12345,
+                    "digest": f"sha256:{digest}",
+                },
+                {
+                    "name": "SHA256SUMS.txt",
+                    "browser_download_url": f"https://github.com/413180794/MouseShare/releases/download/{tag}/SHA256SUMS.txt",
+                    "size": 120,
+                },
+            ],
+        }
 
-    # Newer version found
+    # 1. Formal /releases/latest returns newer version
+    opener = _FakeOpener({
+        LATEST_RELEASE_API: lambda u: _FakeResponse(
+            json.dumps(release_item("v0.8.0")).encode("utf-8"), url=u,
+        ),
+    })
     res = check_for_update(current_version="0.7.10", install_mode=win_port, opener=opener)
-    assert res.status == "update_available"
-    assert res.release.version == "0.8.0"
-    assert "Alt+E" in res.release.notes
-    assert res.asset.name == "MouseShare-0.8.0-Windows-x64-portable.zip"
+    assert res.status == "update_available" and res.release.version == "0.8.0"
 
     # Already up to date
     res_same = check_for_update(current_version="0.8.0", install_mode=win_port, opener=opener)
     assert res_same.status == "up_to_date"
 
-    # 404 (only pre-releases exist) -> no_release
-    res_404 = check_for_update(current_version="0.7.10", install_mode=win_port, opener=_FakeOpener({}))
-    assert res_404.status == "no_release"
+    # 2. S1: /releases/latest returns 404 (only pre-releases published) -> falls back to /releases list,
+    #    ignores drafts, and picks the newest non-draft release!
+    list_payload = [
+        release_item("v0.9.0", draft=True, prerelease=False),
+        release_item("v0.8.1", draft=False, prerelease=True),
+        release_item("v0.7.4", draft=False, prerelease=True),
+    ]
+    opener_404_list = _FakeOpener({
+        RELEASES_LIST_API: lambda u: _FakeResponse(json.dumps(list_payload).encode("utf-8"), url=u),
+    })
+    res_list = check_for_update(current_version="0.7.10", install_mode=win_port, opener=opener_404_list)
+    assert res_list.status == "update_available"
+    assert res_list.release.version == "0.8.1"
+    assert res_list.asset.name == "MouseShare-0.8.1-Windows-x64-portable.zip"
 
-    # 403 API rate limit -> automatic web redirect + SHA256SUMS.txt fallback!
+    # 3. Truly empty /releases list (or only drafts) -> status == "no_release" (not "up_to_date")
+    opener_empty = _FakeOpener({
+        RELEASES_LIST_API: lambda u: _FakeResponse(
+            json.dumps([release_item("v0.9.0", draft=True)]).encode("utf-8"), url=u,
+        ),
+    })
+    res_none = check_for_update(current_version="0.7.10", install_mode=win_port, opener=opener_empty)
+    assert res_none.status == "no_release"
+    assert "最新" not in res_none.message
+
+    # 4. 403 API rate limit + /releases/latest redirecting only to /releases -> falls back to releases.atom!
     def rate_limited(u):
         raise urllib.error.HTTPError(u, 403, "rate limit exceeded", {}, None)
 
-    sums_body = f"{digest}  MouseShare-0.8.0-Windows-x64-portable.zip\n".encode("utf-8")
+    atom_xml = (
+        '<feed><entry><link href="https://github.com/413180794/MouseShare/releases/tag/v0.8.2"/></entry>'
+        '<entry><link href="https://github.com/413180794/MouseShare/releases/tag/v0.7.4"/></entry></feed>'
+    ).encode("utf-8")
+    sums_body = f"{digest}  MouseShare-0.8.2-Windows-x64-portable.zip\n".encode("utf-8")
     fallback_opener = _FakeOpener({
-        "https://api.github.com/repos/413180794/MouseShare/releases/latest": rate_limited,
-        "https://github.com/413180794/MouseShare/releases/latest": lambda u: _FakeResponse(
-            b"<html></html>", url="https://github.com/413180794/MouseShare/releases/tag/v0.8.0",
+        LATEST_RELEASE_API: rate_limited,
+        LATEST_RELEASE_WEB: lambda u: _FakeResponse(
+            b"<html></html>", url="https://github.com/413180794/MouseShare/releases",
         ),
-        "https://github.com/413180794/MouseShare/releases/download/v0.8.0/SHA256SUMS.txt":
+        RELEASES_ATOM_FEED: lambda u: _FakeResponse(atom_xml, url=u),
+        "https://github.com/413180794/MouseShare/releases/download/v0.8.2/SHA256SUMS.txt":
             lambda u: _FakeResponse(sums_body, url=u),
     })
     res_fb = check_for_update(current_version="0.7.10", install_mode=win_port, opener=fallback_opener)
-    assert res_fb.status == "update_available"
-    assert res_fb.release.version == "0.8.0"
-    assert res_fb.asset.name == "MouseShare-0.8.0-Windows-x64-portable.zip"
+    assert res_fb.status == "update_available" and res_fb.release.version == "0.8.2"
     assert resolve_expected_sha256(res_fb.asset, "") == digest
+
+    # 5. Release workflows publish formal releases (not forced --prerelease) for regular version tags
+    build_yml = (ROOT / ".github/workflows/build.yml").read_text(encoding="utf-8")
+    assert "--latest" in build_yml
+    verify_py = (ROOT / "scripts/verify_release.py").read_text(encoding="utf-8")
+    assert "'--prerelease=false'" in verify_py
 
 
 def test_sha256_parsing_cross_check_download_and_failure_modes(tmp_path):
@@ -210,17 +245,14 @@ def test_sha256_parsing_cross_check_download_and_failure_modes(tmp_path):
     )
     assert resolve_expected_sha256(asset, sums_text) == good_hash
 
-    # Mismatched API digest vs SHA256SUMS.txt fails closed
     bad_api_asset = ReleaseAsset(asset.name, asset.url, asset.size, f"sha256:{bad_hash}")
     with pytest.raises(UpdateError):
         resolve_expected_sha256(bad_api_asset, sums_text)
 
-    # Missing SHA-256 fails closed
     no_hash_asset = ReleaseAsset(asset.name, asset.url, asset.size, "")
     with pytest.raises(UpdateError):
         resolve_expected_sha256(no_hash_asset, "")
 
-    # Successful verified download with progress
     progress_calls = []
     opener = _FakeOpener({asset.url: lambda u: _FakeResponse(content, url=u)})
     out = download_and_verify(
@@ -232,17 +264,14 @@ def test_sha256_parsing_cross_check_download_and_failure_modes(tmp_path):
     assert progress_calls and progress_calls[-1] == (len(content), len(content))
     assert not (tmp_path / "dl" / f"{asset.name}.part").exists()
 
-    # Corrupted payload fails closed and deletes .part
     with pytest.raises(UpdateError):
         download_and_verify(asset, tmp_path / "bad", bad_hash, opener=opener)
     assert not list((tmp_path / "bad").iterdir())
 
-    # Non-HTTPS URL rejected
     http_asset = ReleaseAsset(asset.name, "http://example.invalid/file.zip", 10)
     with pytest.raises(UpdateError):
         download_and_verify(http_asset, tmp_path / "http", good_hash, opener=opener)
 
-    # Cancel event aborts and removes .part
     cancel = threading.Event()
     cancel.set()
     with pytest.raises(UpdateCancelled):
@@ -250,92 +279,145 @@ def test_sha256_parsing_cross_check_download_and_failure_modes(tmp_path):
     assert not list((tmp_path / "cancel").iterdir())
 
 
-def test_portable_zip_staging_zip_slip_and_windows_sidecar_launch(tmp_path):
-    # Valid portable zip
+def test_s2_s3_s4_s5_sidecar_json_params_rehash_quotes_and_rollback(tmp_path):
+    # S4: _ps_quote escapes ASCII and all four Unicode PowerShell single quotes
+    tricky = "C:/O'Brien/‘a’/‚b‛/$env:TEMP"
+    quoted = _ps_quote(tricky)
+    assert "O''Brien" in quoted
+    assert "\u2018\u2018a\u2019\u2019" in quoted
+    assert "\u201a\u201ab\u201b\u201b" in quoted
+
+    # Valid portable zip with tricky Unicode / curly-quote app directory (S4: zero string interpolation)
     good_zip = tmp_path / "MouseShare-0.8.0-Windows-x64-portable.zip"
     with zipfile.ZipFile(good_zip, "w") as zf:
         zf.writestr("MouseShare/MouseShare.exe", b"new-exe")
         zf.writestr("MouseShare/_internal/core.dll", b"new-dll")
+    zip_sha = file_sha256(good_zip)
     payload = stage_portable_zip(good_zip, tmp_path / "stage_ok")
     assert (payload / "MouseShare.exe").read_bytes() == b"new-exe"
 
-    # Zip-slip traversal rejected
+    # Zip-slip traversal & missing MouseShare.exe rejected
     evil_zip = tmp_path / "evil.zip"
     with zipfile.ZipFile(evil_zip, "w") as zf:
         zf.writestr("../escape.txt", b"boom")
     with pytest.raises(UpdateError):
         stage_portable_zip(evil_zip, tmp_path / "stage_evil")
 
-    # Missing MouseShare.exe rejected
     empty_zip = tmp_path / "empty.zip"
     with zipfile.ZipFile(empty_zip, "w") as zf:
         zf.writestr("MouseShare/readme.txt", b"hello")
     with pytest.raises(UpdateError):
         stage_portable_zip(empty_zip, tmp_path / "stage_empty")
 
-    # Launch sidecar for Windows portable (mocked Popen)
+    # S4 + S5: Portable sidecar uses JSON params + CLI -ParamsSha256 + -ExpectedSha256 + per-file manifest
     spawned = []
-    app_dir = tmp_path / "app_portable"
+    app_dir = tmp_path / "O’Brien's $中文 App"
     app_dir.mkdir()
     port_mode = InstallMode("win32", "x64", "windows_portable", app_dir, app_dir / "MouseShare.exe", True)
-    should_quit, msg = launch_update(
-        good_zip, port_mode, tmp_path / "work_port", parent_pid=4321,
+    should_quit, _ = launch_update(
+        good_zip, port_mode, tmp_path / "work_port",
+        expected_sha256=zip_sha, parent_pid=4321,
         spawn=lambda cmd, **kw: spawned.append((cmd, kw)),
     )
     assert should_quit is True
-    assert spawned and spawned[0][0][0] == "powershell.exe"
+    cmd, _ = spawned[0]
+    assert cmd[0] == "powershell.exe"
+    assert "-ParamsFile" in cmd and "-ParamsSha256" in cmd and "-ExpectedSha256" in cmd
+    params_path = Path(cmd[cmd.index("-ParamsFile") + 1])
+    params_sha = cmd[cmd.index("-ParamsSha256") + 1]
+    expected_arg = cmd[cmd.index("-ExpectedSha256") + 1]
+    assert expected_arg == zip_sha
+    assert file_sha256(params_path) == params_sha
+    params = json.loads(params_path.read_text(encoding="utf-8"))
+    assert params["parent_pid"] == 4321
+    assert params["mode"] == "windows_portable"
+    assert params["app_dir"] == str(app_dir)
+    assert params["file_hashes"] == {
+        "MouseShare.exe": hashlib.sha256(b"new-exe").hexdigest(),
+        "_internal/core.dll": hashlib.sha256(b"new-dll").hexdigest(),
+    }
+    # Static script contains ZERO interpolated paths from app_dir!
     script_text = (tmp_path / "work_port" / "apply_update.ps1").read_text(encoding="utf-8-sig")
-    assert "$parentPid = 4321" in script_text
-    assert ".mouseshare_update_backup_" in script_text
-    assert "Move-Item" in script_text and "Start-Process" in script_text
+    assert "O’Brien" not in script_text
+    assert script_text.replace("\r\n", "\n") == WINDOWS_SIDECAR_SCRIPT
 
-    # Launch sidecar for Windows installer (Inno Setup)
+    # S5: launch_update rejects tampered file on secondary SHA-256 check
+    with pytest.raises(UpdateError):
+        launch_update(
+            good_zip, port_mode, tmp_path / "work_bad_hash",
+            expected_sha256="0" * 64, parent_pid=4321,
+            spawn=lambda cmd, **kw: None,
+        )
+
+    # S2: Installer sidecar handles UAC cancel (1223), uses $setupArgs (not $args), and relaunches
     setup_exe = tmp_path / "MouseShare-0.8.0-Windows-x64-Setup.exe"
-    setup_exe.write_bytes(b"setup")
+    setup_exe.write_bytes(b"setup-binary")
+    setup_sha = file_sha256(setup_exe)
     inst_mode = InstallMode("win32", "x64", "windows_installer", app_dir, app_dir / "MouseShare.exe", True)
     spawned.clear()
     should_quit, _ = launch_update(
-        setup_exe, inst_mode, tmp_path / "work_inst", parent_pid=9876,
+        setup_exe, inst_mode, tmp_path / "work_inst",
+        expected_sha256=setup_sha, parent_pid=9876,
         spawn=lambda cmd, **kw: spawned.append((cmd, kw)),
     )
     assert should_quit is True
-    inst_script = (tmp_path / "work_inst" / "apply_update.ps1").read_text(encoding="utf-8-sig")
-    assert "$parentPid = 9876" in inst_script
-    assert "/SILENT" in inst_script and "/CLOSEAPPLICATIONS" in inst_script
+    inst_params = json.loads((tmp_path / "work_inst" / "update_params.json").read_text(encoding="utf-8"))
+    assert inst_params["mode"] == "windows_installer" and inst_params["parent_pid"] == 9876
+    assert "$setupArgs" in WINDOWS_SIDECAR_SCRIPT and "$args =" not in WINDOWS_SIDECAR_SCRIPT
+    assert "1223" in WINDOWS_SIDECAR_SCRIPT and "--update-notice" in WINDOWS_SIDECAR_SCRIPT
+    assert "Restore-BackupItems" in WINDOWS_SIDECAR_SCRIPT
 
     # Source mode never overwrites files
     src_mode = InstallMode("win32", "x64", "source", app_dir, app_dir / "python.exe", False)
     should_quit, _ = launch_update(good_zip, src_mode, tmp_path / "work_src")
     assert should_quit is False
 
-    # Direct script builders escape single quotes in paths safely
-    p_payload, p_app = Path("C:/User's/p"), Path("C:/App's/a")
-    quoted = build_windows_portable_script(
-        parent_pid=1, payload_dir=p_payload, app_dir=p_app, stage_root=Path("C:/Stage"),
-    )
-    assert f"'{str(p_payload).replace(chr(39), chr(39)*2)}'" in quoted
-    assert f"'{str(p_app).replace(chr(39), chr(39)*2)}'" in quoted
-    p_setup = Path("C:/User's/Setup.exe")
-    inst_q = build_windows_installer_script(
-        parent_pid=2, installer_exe=p_setup, app_dir=p_app,
-    )
-    assert f"'{str(p_setup).replace(chr(39), chr(39)*2)}'" in inst_q
+
+def test_cleanup_after_update_prunes_backups_and_old_downloads(tmp_path):
+    app_dir = tmp_path / "app"
+    data_dir = tmp_path / "data"
+    (app_dir / ".mouseshare_update_backup_111").mkdir(parents=True)
+    (app_dir / ".mouseshare_update_stale_111").mkdir(parents=True)
+    (app_dir / "MouseShare.exe").write_bytes(b"exe")
+    (data_dir / "updates" / "0.7.9").mkdir(parents=True)
+    (data_dir / "updates" / "0.7.10").mkdir(parents=True)
+    (data_dir / "updates" / "0.8.0").mkdir(parents=True)
+
+    mode = InstallMode("win32", "x64", "windows_portable", app_dir, app_dir / "MouseShare.exe", True)
+    cleanup_after_update(data_dir, current_version="0.7.10", install_mode=mode)
+
+    assert not (app_dir / ".mouseshare_update_backup_111").exists()
+    assert not (app_dir / ".mouseshare_update_stale_111").exists()
+    assert not (data_dir / "updates" / "0.7.9").exists()
+    assert not (data_dir / "updates" / "0.7.10").exists()
+    assert (data_dir / "updates" / "0.8.0").exists()
 
 
-def test_update_dialog_and_main_window_auto_check_toggle(tmp_path):
+def test_update_dialog_notices_and_main_window_integration(tmp_path):
     app = QApplication.instance() or QApplication([])
     apply_theme(app)
     settings = Settings(tmp_path)
     settings.set(language="zh_CN")
     window = MainWindow(settings, Identity(tmp_path), demo=True)
     try:
-        # Default auto_check_updates is True; user can turn it off in Settings and save.
         assert window.auto_check_updates.isChecked() is True
         window.auto_check_updates.setChecked(False)
         window.save_settings()
         assert Settings(tmp_path).get("auto_check_updates") is False
 
-        # Silent check discovering a new version updates sidebar button, tray action, and status label.
+        # S2: show_update_notice("cancelled") displays clear cancellation message
+        window.show_update_notice("cancelled")
+        assert "更新已取消" in window.notice_label.text()
+        assert "更新已取消" in window.update_status_label.text()
+
+        # S3: show_update_notice("rolled_back") displays rollback message
+        window.show_update_notice("rolled_back")
+        assert "回滚" in window.notice_label.text()
+
+        # S5: show_update_notice("hash_mismatch") displays verification failure message
+        window.show_update_notice("hash_mismatch")
+        assert "SHA-256" in window.notice_label.text()
+
         payload_bytes = b"verified-zip"
         digest = hashlib.sha256(payload_bytes).hexdigest()
         asset = ReleaseAsset(
@@ -361,7 +443,6 @@ def test_update_dialog_and_main_window_auto_check_toggle(tmp_path):
         assert "0.8.0" in window.tray_update_action.text()
         assert "0.8.0" in window.update_status_label.text()
 
-        # Dialog renders version, notes, and executes mocked download + restart callback.
         restarted = []
         dialog = UpdateDialog(
             tmp_path,
@@ -374,6 +455,12 @@ def test_update_dialog_and_main_window_auto_check_toggle(tmp_path):
             mode_detector=lambda: mode,
         )
         try:
+            # S1: no_release must NOT claim "已是最新版本"
+            no_rel = UpdateCheckResult(status="no_release", current_version="0.7.10", install_mode=mode)
+            dialog.apply_result(no_rel)
+            assert "最新" not in dialog.heading_label.text()
+            assert not dialog.install_button.isEnabled()
+
             dialog.apply_result(update_res)
             assert "0.8.0" in dialog.heading_label.text()
             assert "修复游戏组合键" in dialog.notes_view.toPlainText()
@@ -387,7 +474,6 @@ def test_update_dialog_and_main_window_auto_check_toggle(tmp_path):
                 threading.Event().wait(0.02)
             assert restarted == [True]
 
-            # Verify English translation has no Han characters in UpdateDialog UI chrome.
             set_language("en")
             dialog_en = UpdateDialog(tmp_path, lambda: None, window, mode_detector=lambda: mode)
             try:

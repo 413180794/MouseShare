@@ -123,7 +123,7 @@ jobs:
         with:
           path: packages
           merge-multiple: true
-      - name: Publish preview with SHA-256 checksums
+      - name: Publish release with SHA-256 checksums
         env:
           GH_TOKEN: ${{ github.token }}
         shell: bash
@@ -136,7 +136,13 @@ jobs:
           fi
           cd packages
           sha256sum -- * > SHA256SUMS.txt
-          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
-            --title "MouseShare $GITHUB_REF_NAME · Preview" --prerelease \
-            --notes-file ../docs/RELEASE.md ./*
+          if [[ "$GITHUB_REF_NAME" == *-* ]]; then
+            gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
+              --title "MouseShare $GITHUB_REF_NAME · Preview" --prerelease \
+              --notes-file ../docs/RELEASE.md ./*
+          else
+            gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
+              --title "MouseShare $GITHUB_REF_NAME" --latest \
+              --notes-file ../docs/RELEASE.md ./*
+          fi
 
