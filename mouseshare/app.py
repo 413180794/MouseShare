@@ -6,6 +6,7 @@ import os
 import platform
 import socket
 import sys
+import threading
 import time
 
 from PySide6.QtCore import QObject, QSize, Qt, QTimer, QUrl, Signal
@@ -28,6 +29,7 @@ from .branding import app_icon, line_icon, tray_icon
 from .clipboard import ClipboardSync
 from .config import Settings
 from .drop_overlay import EdgePortal
+from .elevation import is_elevated, relaunch_as_admin, wait_for_pid_exit
 from .engine import Engine
 from .file_clipboard import FileClipboard
 from .games import GAMES, add_defaults
@@ -58,6 +60,8 @@ from .security import Identity
 from .share_ui import SharePanel
 from .sharing import SharingService
 from .trigger_picker import TriggerPicker
+from .update_ui import UpdateDialog
+from .updater import check_for_update, cleanup_after_update, detect_install_mode
 from .ui import (
     ACCENT,
     INK_2,
@@ -90,6 +94,7 @@ class Bridge(QObject):
     error = Signal(object)
     sharing = Signal(object)
     auxiliary = Signal(object)
+    update_result = Signal(object, bool)
 
 
 
@@ -101,11 +106,17 @@ class MainWindow(QMainWindow):
         self.peers, self.dialogs = {}, {}
         self.closed = False
         self.permission_guide = None
+        self.update_dialog = None
+        self.latest_update = None
+        self._checking_update = False
+        self._tray_message_target = "sharing"
+        self._update_checker = check_for_update
         self.bridge = Bridge()
         self.bridge.peer.connect(self.found_peer)
         self.bridge.pair.connect(self.pair_dialog)
         self.bridge.status.connect(self.show_status)
         self.bridge.error.connect(self.notice)
+        self.bridge.update_result.connect(self._handle_update_result)
         self.engine = Engine(settings, self.bridge.status.emit, local_id=identity.id,
                              auxiliary=self.bridge.auxiliary.emit)
         self.bridge.auxiliary.connect(self.engine_event)
@@ -151,6 +162,9 @@ class MainWindow(QMainWindow):
                 self.discovery.start()
             except OSError:
                 self.notice(tr('共享端口 24872 被占用。请检查是否运行了另一份 MouseShare。'))
+            QTimer.singleShot(8000, self._schedule_update_cleanup)
+            if self.settings.get('auto_check_updates', True):
+                QTimer.singleShot(4000, lambda: self.check_for_updates(silent=True))
         else:
             self.show_status({"state": "local", "game": False, "manual_game": False, "auto_reason": "",
                               "paused": False, "connected": False, "peer_available": False,
@@ -199,6 +213,11 @@ class MainWindow(QMainWindow):
         self.permission_button.setIcon(line_icon("shield", INK_2, 17))
         self.permission_button.clicked.connect(self.check_permissions)
         rail.addWidget(self.permission_button)
+        self.update_button = QPushButton(tr('检查更新'))
+        self.update_button.setObjectName("quiet")
+        self.update_button.setIcon(line_icon("update", INK_2, 17))
+        self.update_button.clicked.connect(lambda: self.check_for_updates(silent=False))
+        rail.addWidget(self.update_button)
         help_button = QPushButton(tr('使用说明'))
         help_button.setObjectName("quiet")
         help_button.setIcon(line_icon("help", INK_2, 17))
@@ -471,6 +490,37 @@ class MainWindow(QMainWindow):
         self.device_info = text_label(tr('设备指纹  {p0}', p0=self.identity.id[:16]), "hint")
         body.addWidget(self.device_info)
         layout.addWidget(box)
+        box, body = card(tr('软件更新'), tr('检查 GitHub 正式版 Release，下载后自动校验 SHA-256 并替换重启。'))
+        update_row = QHBoxLayout()
+        update_row.setSpacing(12)
+        self.update_status_label = text_label(tr('当前版本：v{p0}', p0=__version__), "hint", True)
+        update_row.addWidget(self.update_status_label, 1)
+        self.check_update_button = QPushButton(tr('检查更新'))
+        self.check_update_button.clicked.connect(lambda: self.check_for_updates(silent=False))
+        update_row.addWidget(self.check_update_button)
+        body.addLayout(update_row)
+        self.auto_check_updates = QCheckBox(tr('启动时自动静默检查更新'))
+        self.auto_check_updates.setChecked(self.settings.get('auto_check_updates', True))
+        body.addWidget(self.auto_check_updates)
+        layout.addWidget(box)
+        box, body = card(tr('高权限游戏与组合键 · Windows'), tr('若 A 机或 B 机上的游戏以管理员身份运行，提升 MouseShare 权限可避免组合键被 Windows UIPI 拦截。'))
+        self.run_as_admin = QCheckBox(tr('启动时以管理员身份运行（兼容高权限游戏）'))
+        self.run_as_admin.setChecked(self.settings.get('run_as_admin', False))
+        self.run_as_admin.setEnabled(sys.platform == 'win32')
+        body.addWidget(self.run_as_admin)
+        elev_row = QHBoxLayout()
+        elev_row.setSpacing(12)
+        elevated_now = bool(self.backend.is_elevated())
+        self.elevate_now_button = QPushButton(tr('当前已以管理员身份运行') if elevated_now else tr('以管理员身份重启'))
+        self.elevate_now_button.setEnabled(sys.platform == 'win32' and not elevated_now)
+        self.elevate_now_button.clicked.connect(self.restart_as_admin)
+        elev_row.addWidget(self.elevate_now_button, 0, Qt.AlignmentFlag.AlignLeft)
+        elev_row.addWidget(text_label(
+            tr('开启后将在下次启动时通过 UAC 请求管理员权限（与开机自启同开时每次登录会弹 UAC）；管理员模式下文件拖放受 UIPI 限制。'), 'hint', True), 1)
+        body.addLayout(elev_row)
+        if sys.platform != 'win32':
+            body.addWidget(text_label(tr('此项仅适用于 Windows 端的高权限游戏窗口。'), 'hint', True))
+        layout.addWidget(box)
         box, body = card(tr('宏软件兼容 · Windows'), tr('控制另一台电脑时，将本机宏软件模拟出的键鼠输入转发给对方。'))
         self.forward_injected = QCheckBox(tr('转发本机宏软件模拟输入'))
         self.forward_injected.setChecked(self.settings.get('forward_injected', False))
@@ -594,6 +644,8 @@ class MainWindow(QMainWindow):
                     game_processes=[s.strip() for s in self.games.text().split(";") if s.strip()],
                     forward_injected=self.forward_injected.isChecked(),
                     passthrough_triggers=split_trigger_text(self.passthrough_triggers.text()),
+                    run_as_admin=self.run_as_admin.isChecked(),
+                    auto_check_updates=self.auto_check_updates.isChecked(),
                     startup=self.startup.isChecked(), swap_ctrl_meta=self.swap.isChecked(),
                     remote_pointer=self.pointer_highlight.isChecked(), pointer_color=self.pointer_color.currentData())
 
@@ -603,6 +655,7 @@ class MainWindow(QMainWindow):
         for signal in (self.device_name.textChanged, self.side.currentIndexChanged,
                        self.speed.valueChanged, self.fullscreen.toggled, self.games.textChanged,
                        self.forward_injected.toggled, self.passthrough_triggers.textChanged,
+                       self.run_as_admin.toggled, self.auto_check_updates.toggled,
                        self.startup.toggled, self.swap.toggled, self.pointer_highlight.toggled, self.pointer_color.currentIndexChanged):
             signal.connect(self.settings_changed)
         self.settings_changed()
@@ -685,7 +738,10 @@ class MainWindow(QMainWindow):
         share = QAction(tr('文件与剪贴板'), self)
         share.triggered.connect(self.show_sharing)
         menu.addAction(share)
-        self.tray.messageClicked.connect(self.show_sharing)
+        self.tray_update_action = QAction(tr('检查更新…'), self)
+        self.tray_update_action.triggered.connect(lambda: self.check_for_updates(silent=False))
+        menu.addAction(self.tray_update_action)
+        self.tray.messageClicked.connect(self._on_tray_message_clicked)
         menu.addSeparator()
         quit_action = QAction(tr('退出'), self)
         quit_action.triggered.connect(QApplication.instance().quit)
@@ -764,6 +820,12 @@ class MainWindow(QMainWindow):
         self.update_actions()
         self.share_panel.update_recipients()
         self.tray.setToolTip(tr('MouseShare · {title}', title=title))
+        if state.get('elevated_foreground') and not state.get('elevated'):
+            if previous_state.get('elevated_foreground') != state.get('elevated_foreground'):
+                self.notice(tr(
+                    '检测到高权限窗口（{p0}），普通权限下无法捕获其组合键；请在「共享设置」点击「以管理员身份重启」。',
+                    p0=state['elevated_foreground'],
+                ))
         if state.get('game') or state.get('paused') or state.get('system_blocked') or not state['connected']:
             self.sharing.pause()
         if hasattr(self, 'share_panel'):
@@ -998,13 +1060,136 @@ class MainWindow(QMainWindow):
             provider = (lambda: {"accessibility": False, "input_monitoring": False}) if self.demo else None
             self.permission_guide = PermissionGuide(
                 self.backend, lambda: self.engine.command("permissions"), self,
-                status_provider=provider, demo=self.demo)
+                status_provider=provider, demo=self.demo, on_elevate=self.restart_as_admin)
         self.permission_guide.show()
         self.permission_guide.raise_()
         self.permission_guide.activateWindow()
 
+    def restart_as_admin(self):
+        if self.demo:
+            self.notice(tr('演示模式不会重启进程。'))
+            return
+        if sys.platform != 'win32':
+            self.notice(tr('此项仅适用于 Windows 端的高权限游戏窗口。'))
+            return
+        if self.backend.is_elevated():
+            self.notice(tr('当前已以管理员身份运行。'))
+            return
+        if relaunch_as_admin(wait_pid=os.getpid()):
+            self.shutdown()
+            QApplication.instance().quit()
+        else:
+            self.notice(tr('未获得管理员授权，将继续以普通权限运行。'))
+
+    def _on_tray_message_clicked(self):
+        if self._tray_message_target == "update":
+            self.open_update_dialog(start_check=self.latest_update is None)
+        else:
+            self.show_sharing()
+
+    def _quit_for_update(self):
+        self.shutdown()
+        QApplication.instance().quit()
+
+    def _schedule_update_cleanup(self):
+        if self.closed:
+            return
+        threading.Thread(
+            target=cleanup_after_update,
+            args=(self.settings.directory,),
+            kwargs={"current_version": __version__},
+            daemon=True,
+            name="update-cleanup",
+        ).start()
+
+    def open_update_dialog(self, *, start_check=False):
+        if self.update_dialog is None:
+            self.update_dialog = UpdateDialog(
+                self.settings.directory,
+                self._quit_for_update,
+                self,
+                checker=self._update_checker,
+            )
+        if self.latest_update is not None and not start_check:
+            self.update_dialog.apply_result(self.latest_update)
+        self.update_dialog.show()
+        self.update_dialog.raise_()
+        self.update_dialog.activateWindow()
+        if start_check:
+            self.update_dialog.start_check()
+
+    def check_for_updates(self, *, silent=False):
+        if not silent:
+            has_update = bool(self.latest_update and self.latest_update.status == "update_available")
+            self.open_update_dialog(start_check=not has_update)
+            return
+        if self._checking_update or self.closed:
+            return
+        self._checking_update = True
+
+        def worker():
+            res = self._update_checker(current_version=__version__, install_mode=detect_install_mode())
+            if not self.closed:
+                self.bridge.update_result.emit(res, True)
+
+        threading.Thread(target=worker, daemon=True, name="startup-update-check").start()
+
+    def _handle_update_result(self, result, silent):
+        self._checking_update = False
+        if self.closed:
+            return
+        self.latest_update = result
+        if result.status == "update_available" and result.release:
+            ver = result.release.version
+            self.update_status_label.setText(tr('发现新版本 v{p0}，点击「检查更新」查看说明并升级。', p0=ver))
+            self.update_button.setText(tr('发现新版本 v{p0}', p0=ver))
+            self.update_button.setProperty("tone", "warning")
+            self.update_button.setIcon(line_icon("update", WARN_INK, 17))
+            self.update_button.style().unpolish(self.update_button)
+            self.update_button.style().polish(self.update_button)
+            self.tray_update_action.setText(tr('发现新版本 v{p0} · 立即更新', p0=ver))
+            if silent and QSystemTrayIcon.isSystemTrayAvailable():
+                self._tray_message_target = "update"
+                self.tray.showMessage(
+                    tr('MouseShare 发现新版本 v{p0}', p0=ver),
+                    tr('点击查看更新说明并一键下载安装。'),
+                )
+        elif result.status == "up_to_date":
+            self.update_status_label.setText(result.message or tr('当前已是最新版本（v{p0}）', p0=__version__))
+            self.update_button.setText(tr('检查更新'))
+            self.update_button.setProperty("tone", "")
+            self.update_button.setIcon(line_icon("update", INK_2, 17))
+            self.update_button.style().unpolish(self.update_button)
+            self.update_button.style().polish(self.update_button)
+            self.tray_update_action.setText(tr('检查更新…'))
+        elif result.status == "no_release":
+            if not silent:
+                self.update_status_label.setText(result.message or tr('暂未找到可用的发布版本'))
+        elif not silent:
+            self.update_status_label.setText(result.message or tr('检查更新失败，请稍后重试。'))
+        if self.update_dialog is not None and self.update_dialog.isVisible():
+            self.update_dialog.apply_result(result)
+
+    def show_update_notice(self, code: str):
+        messages = {
+            "cancelled": tr('更新已取消，已恢复运行当前版本。'),
+            "rolled_back": tr('更新未能完成，已自动回滚并恢复到原版本。'),
+            "hash_mismatch": tr('更新文件二次 SHA-256 校验未通过，已中止更新并恢复原版本。'),
+            "failed": tr('更新未能完成，已恢复运行当前版本；可稍后重试或前往发布页手动下载。'),
+        }
+        text = messages.get(code)
+        if not text:
+            return
+        self.notice(text)
+        self.update_status_label.setText(text)
+        self.show_normal()
+        if QSystemTrayIcon.isSystemTrayAvailable():
+            self._tray_message_target = "update"
+            self.tray.showMessage(tr('MouseShare · 更新提示'), text)
+
     def closeEvent(self, event):
         if QSystemTrayIcon.isSystemTrayAvailable() and not self.closed:
+            self._tray_message_target = "sharing"
             self.hide()
             self.tray.showMessage(tr('MouseShare 正在后台运行'), tr('从托盘菜单退出；') + shortcut('panic') + tr(' 随时收回键鼠。'))
             event.ignore()
@@ -1027,6 +1212,8 @@ class MainWindow(QMainWindow):
             self.linux_session.stop()
         if self.permission_guide:
             self.permission_guide.close()
+        if self.update_dialog:
+            self.update_dialog.close()
         for dialog, session in list(self.dialogs.values()):
             session.approve(False)
             dialog.reject()
@@ -1049,8 +1236,25 @@ def main():
     parser.add_argument('--diagnostics', action='store_true', help='Write local input health counts without key values')
     parser.add_argument('--pointer-trace', action='store_true',
                         help='Log bounded local cursor coordinates, ownership and key timing during diagnosis')
+    parser.add_argument('--wait-pid', type=int, default=0,
+                        help='Wait for a previous MouseShare process to exit before starting')
+    parser.add_argument('--elevated-attempt', action='store_true',
+                        help='Internal guard to prevent repeated UAC prompts')
+    parser.add_argument('--update-notice', choices=('cancelled', 'rolled_back', 'hash_mismatch', 'failed'),
+                        default='', help='Internal status banner shown after an aborted or rolled-back update')
     args = parser.parse_args()
     set_language('system')
+    if args.wait_pid:
+        wait_for_pid_exit(args.wait_pid, timeout=5.0)
+    if (sys.platform == "win32" and not args.demo and not args.smoke_test
+            and not args.drop_smoke_test and not args.preview_drop
+            and not args.paste_to and not args.elevated_attempt):
+        try:
+            if Settings().get("run_as_admin", False) and not is_elevated():
+                if relaunch_as_admin(wait_pid=os.getpid()):
+                    return 0
+        except Exception:
+            pass
     if sys.platform == "win32":
         try:
             ctypes.windll.user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))
@@ -1156,5 +1360,7 @@ def main():
         window.show()
         if sys.platform == "darwin" and not args.demo and not window.backend.permissions():
             QTimer.singleShot(0, window.check_permissions)
+    if args.update_notice:
+        QTimer.singleShot(0, lambda code=args.update_notice: window.show_update_notice(code))
     return app.exec()
 

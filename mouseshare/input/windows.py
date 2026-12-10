@@ -3,8 +3,9 @@ import ctypes as C
 import threading
 from ctypes import wintypes as W
 
+from ..elevation import is_elevated as _is_process_elevated, is_pid_elevated
 from ..i18n import tr
-from .base import MARKER, BaseBackend
+from .base import ALT, MARKER, BaseBackend
 from .keymap import HID_TO_WIN, WIN_SCANS, WIN_VK_DIRECT, WIN_VK_ZERO_SCAN_NAV
 from .windows_cursor import WindowsCursorShield
 
@@ -90,6 +91,7 @@ U.GetCursorPos.restype = W.BOOL
 U.GetWindowRect.argtypes = [W.HWND, C.POINTER(W.RECT)]
 U.GetClassNameW.argtypes = [W.HWND, W.LPWSTR, C.c_int]
 U.GetWindowThreadProcessId.argtypes = [W.HWND, C.POINTER(W.DWORD)]
+U.GetWindowThreadProcessId.restype = W.DWORD
 U.MonitorFromWindow.argtypes = [W.HWND, W.DWORD]
 U.MonitorFromWindow.restype = W.HANDLE
 U.GetMonitorInfoW.argtypes = [W.HANDLE, C.c_void_p]
@@ -117,6 +119,31 @@ U.DispatchMessageW.argtypes = [C.POINTER(W.MSG)]
 U.DispatchMessageW.restype = LRESULT
 U.GetKeyState.argtypes = [C.c_int]
 U.GetKeyState.restype = C.c_short
+U.GetAsyncKeyState.argtypes = [C.c_int]
+U.GetAsyncKeyState.restype = C.c_short
+U.MapVirtualKeyW.argtypes = [W.UINT, W.UINT]
+U.MapVirtualKeyW.restype = W.UINT
+U.SetLayeredWindowAttributes.argtypes = [W.HWND, W.COLORREF, C.c_ubyte, W.DWORD]
+U.SetLayeredWindowAttributes.restype = W.BOOL
+U.ShowWindow.argtypes = [W.HWND, C.c_int]
+U.ShowWindow.restype = W.BOOL
+U.SetForegroundWindow.argtypes = [W.HWND]
+U.SetForegroundWindow.restype = W.BOOL
+U.BringWindowToTop.argtypes = [W.HWND]
+U.BringWindowToTop.restype = W.BOOL
+U.SetActiveWindow.argtypes = [W.HWND]
+U.SetActiveWindow.restype = W.HWND
+U.SetFocus.argtypes = [W.HWND]
+U.SetFocus.restype = W.HWND
+U.AttachThreadInput.argtypes = [W.DWORD, W.DWORD, W.BOOL]
+U.AttachThreadInput.restype = W.BOOL
+U.IsWindow.argtypes = [W.HWND]
+U.IsWindow.restype = W.BOOL
+U.IsWindowVisible.argtypes = [W.HWND]
+U.IsWindowVisible.restype = W.BOOL
+U.SendMessageTimeoutW.argtypes = [W.HWND, W.UINT, W.WPARAM, W.LPARAM, W.UINT, W.UINT, C.POINTER(ULONG_PTR)]
+U.SendMessageTimeoutW.restype = LRESULT
+K.GetCurrentThreadId.restype = W.DWORD
 K.GetModuleHandleW.argtypes = [W.LPCWSTR]
 K.GetModuleHandleW.restype = W.HMODULE
 K.OpenProcess.argtypes = [W.DWORD, W.BOOL, W.DWORD]
@@ -131,6 +158,36 @@ LOCK_KEYS = (
     ("scroll", 0x91, 71),  # VK_SCROLL -> HID 71
 )
 
+MODIFIER_VKS = (
+    (224, 0xA2),  # LCtrl  -> VK_LCONTROL
+    (225, 0xA0),  # LShift -> VK_LSHIFT
+    (226, 0xA4),  # LAlt   -> VK_LMENU
+    (227, 0x5B),  # LWin   -> VK_LWIN
+    (228, 0xA3),  # RCtrl  -> VK_RCONTROL
+    (229, 0xA1),  # RShift -> VK_RSHIFT
+    (230, 0xA5),  # RAlt   -> VK_RMENU
+    (231, 0x5C),  # RWin   -> VK_RWIN
+)
+MODIFIER_HID_TO_VK = dict(MODIFIER_VKS)
+BUTTON_VKS = {1: 0x01, 2: 0x02, 3: 0x04, 4: 0x05, 5: 0x06}
+DIRECT_HID_TO_VK = {hid: vk for vk, hid in WIN_VK_DIRECT.items()}
+ZERO_SCAN_HID_TO_VK = {hid: vk for vk, hid in WIN_VK_ZERO_SCAN_NAV.items()}
+
+WS_POPUP = 0x80000000
+WS_EX_TOOLWINDOW = 0x00000080
+WS_EX_LAYERED = 0x00080000
+LWA_ALPHA = 0x00000002
+SW_HIDE = 0
+SW_SHOW = 5
+WM_SYSCOMMAND = 0x0112
+SC_MOUSEMENU = 0xF090
+SC_KEYMENU = 0xF100
+WM_MENUCHAR = 0x0120
+MNC_CLOSE = 1
+WM_APP_CAPTURE_FOCUS = 0x8001
+SMTO_ABORTIFHUNG = 0x0002
+DESKTOP_CLASSES = frozenset({"Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd"})
+
 
 class MonitorInfo(C.Structure):
     _fields_ = [("cbSize", W.DWORD), ("rcMonitor", W.RECT), ("rcWork", W.RECT), ("dwFlags", W.DWORD)]
@@ -142,11 +199,15 @@ class WindowsBackend(BaseBackend):
         self.last = None
         self.raw_absolute = {}
         self.raw_window = None
+        self.capture_window = None
+        self._prev_foreground = None
+        self._elevated = _is_process_elevated()
         self.thread_id = 0
         self.started = threading.Event()
         self.mouse_hook = self.key_hook = None
         self._cursor_shield = WindowsCursorShield()
         self.captured_moves = self.edge_pressure_moves = self.stationary_hook_moves = 0
+        self.focus_switches = self.alt_resyncs = 0
 
     def cursor_hidden(self, hidden):
         self._cursor_shield.set_enabled(hidden)
@@ -207,6 +268,15 @@ class WindowsBackend(BaseBackend):
                                                W.HWND(-3), None, module, None)
             if not self.raw_window:
                 raise C.WinError(C.get_last_error())
+            # Invisible 1x1 top-level tool window takes foreground focus while
+            # controlling a peer so local games (hooks / DirectInput / Alt menu)
+            # do not intercept combo keys such as Alt+E / Alt+F.
+            self.capture_window = U.CreateWindowExW(
+                WS_EX_TOOLWINDOW | WS_EX_LAYERED, class_name, "MouseShareCapture",
+                WS_POPUP, 0, 0, 1, 1, None, None, module, None,
+            )
+            if self.capture_window:
+                U.SetLayeredWindowAttributes(self.capture_window, 0, 1, LWA_ALPHA)
             device = RawInputDevice(1, 2, 0x100, self.raw_window)  # RIDEV_INPUTSINK
             if not U.RegisterRawInputDevices(C.byref(device), 1, C.sizeof(device)):
                 raise C.WinError(C.get_last_error())
@@ -226,6 +296,9 @@ class WindowsBackend(BaseBackend):
             for hook in (self.mouse_hook, self.key_hook):
                 if hook:
                     U.UnhookWindowsHookEx(hook)
+            if self.capture_window:
+                U.DestroyWindow(self.capture_window)
+                self.capture_window = None
             if self.raw_window:
                 device = RawInputDevice(1, 2, 1, None)  # RIDEV_REMOVE
                 U.RegisterRawInputDevices(C.byref(device), 1, C.sizeof(device))
@@ -241,13 +314,76 @@ class WindowsBackend(BaseBackend):
     def capture(self, enabled):
         if enabled:
             self._cursor_shield.set_enabled(True)
+            self._sync_capture_focus(True)
         super().capture(bool(enabled))
         if not enabled:
+            self._sync_capture_focus(False)
             self._cursor_shield.set_enabled(False)
         self.raw_absolute.clear()
         self.last = None
 
+    def _sync_capture_focus(self, enabled):
+        hwnd = self.capture_window
+        if not hwnd:
+            return
+        if not self.thread_id or K.GetCurrentThreadId() == self.thread_id:
+            self._apply_capture_focus(enabled)
+            return
+        result = ULONG_PTR()
+        U.SendMessageTimeoutW(
+            hwnd, WM_APP_CAPTURE_FOCUS, 1 if enabled else 0, 0,
+            SMTO_ABORTIFHUNG, 150, C.byref(result),
+        )
+
+    def _focus_window(self, target):
+        if not target:
+            return False
+        if U.SetForegroundWindow(target) and U.GetForegroundWindow() == target:
+            return True
+        fg = U.GetForegroundWindow()
+        fg_tid = U.GetWindowThreadProcessId(fg, None) if fg else 0
+        my_tid = K.GetCurrentThreadId()
+        attached = False
+        try:
+            if fg_tid and fg_tid != my_tid:
+                attached = bool(U.AttachThreadInput(fg_tid, my_tid, True))
+            U.BringWindowToTop(target)
+            U.SetForegroundWindow(target)
+            U.SetActiveWindow(target)
+            U.SetFocus(target)
+        finally:
+            if attached:
+                U.AttachThreadInput(fg_tid, my_tid, False)
+        return U.GetForegroundWindow() == target
+
+    def _apply_capture_focus(self, enabled):
+        hwnd = self.capture_window
+        if not hwnd:
+            return
+        if enabled:
+            fg = U.GetForegroundWindow()
+            if fg and fg != hwnd:
+                self._prev_foreground = fg
+            U.ShowWindow(hwnd, SW_SHOW)
+            if self._focus_window(hwnd):
+                self.focus_switches += 1
+        else:
+            prev = self._prev_foreground
+            self._prev_foreground = None
+            was_ours = U.GetForegroundWindow() == hwnd
+            U.ShowWindow(hwnd, SW_HIDE)
+            if was_ours and prev and prev != hwnd and U.IsWindow(prev) and U.IsWindowVisible(prev):
+                self._focus_window(prev)
+
     def window_proc(self, hwnd, msg, wparam, lparam):
+        if msg == WM_APP_CAPTURE_FOCUS:
+            self._apply_capture_focus(bool(wparam))
+            return 0
+        if hwnd == self.capture_window:
+            if msg == WM_SYSCOMMAND and (wparam & 0xFFF0) in (SC_KEYMENU, SC_MOUSEMENU):
+                return 0
+            if msg == WM_MENUCHAR:
+                return MNC_CLOSE << 16
         if msg == 0x00FF:  # WM_INPUT
             try:
                 size = W.UINT()
@@ -389,6 +525,12 @@ class WindowsBackend(BaseBackend):
                         else:
                             if event and self.passthrough(event):
                                 return U.CallNextHookEx(None, code, msg, pointer)
+                            if (self.captured and event and event["down"] and (data.flags & 0x20)
+                                    and key not in ALT and not (self.keys & ALT)
+                                    and not (self.active_passthrough_keys & ALT)):
+                                alt_key = 230 if (U.GetAsyncKeyState(0xA5) & 0x8000) else 226
+                                self.alt_resyncs += 1
+                                self.physical({"type": "key", "key": alt_key, "down": True})
                             if event and self.physical(event):
                                 return 1
                             if key is None and self.captured:
@@ -423,6 +565,69 @@ class WindowsBackend(BaseBackend):
             self.send(value)
             self.injected_keys.add(key) if down else self.injected_keys.discard(key)
 
+    def _hid_to_vk(self, hid):
+        vk = MODIFIER_HID_TO_VK.get(hid) or DIRECT_HID_TO_VK.get(hid) or ZERO_SCAN_HID_TO_VK.get(hid)
+        if vk:
+            return vk
+        scan = HID_TO_WIN.get(hid)
+        if scan is None:
+            return 0
+        return int(U.MapVirtualKeyW(scan, 3) or U.MapVirtualKeyW(scan & 0xFF, 1))
+
+    def reconcile_physical(self):
+        for key in tuple(self.keys):
+            vk = self._hid_to_vk(key)
+            if vk and not (U.GetAsyncKeyState(vk) & 0x8000):
+                self.recovered_releases += 1
+                self.physical({"type": "key", "key": key, "down": False})
+        for button in tuple(self.buttons):
+            vk = BUTTON_VKS.get(button)
+            if vk and not (U.GetAsyncKeyState(vk) & 0x8000):
+                self.recovered_releases += 1
+                self.physical({"type": "button", "button": button, "down": False})
+
+    def active_modifiers(self):
+        active = []
+        for hid, vk in MODIFIER_VKS:
+            if U.GetAsyncKeyState(vk) & 0x8000:
+                active.append(hid)
+                self.keys.add(hid)
+            else:
+                self.keys.discard(hid)
+        return active
+
+    def is_elevated(self):
+        return bool(self._elevated)
+
+    def _exe_for_pid(self, pid):
+        exe = ""
+        handle = K.OpenProcess(0x1000, False, pid)
+        if handle:
+            try:
+                text = C.create_unicode_buffer(32768)
+                size = W.DWORD(len(text))
+                if K.QueryFullProcessImageNameW(handle, 0, text, C.byref(size)):
+                    exe = text.value.rsplit("\\", 1)[-1]
+            finally:
+                K.CloseHandle(handle)
+        return exe
+
+    def foreground_elevated(self):
+        if self._elevated:
+            return False, ""
+        hwnd = U.GetForegroundWindow()
+        if not hwnd or hwnd == self.capture_window:
+            return False, ""
+        class_name = C.create_unicode_buffer(256)
+        U.GetClassNameW(hwnd, class_name, 256)
+        if class_name.value in DESKTOP_CLASSES:
+            return False, ""
+        pid = W.DWORD()
+        U.GetWindowThreadProcessId(hwnd, C.byref(pid))
+        if not pid.value or not is_pid_elevated(pid.value, self_elevated=False):
+            return False, ""
+        return True, self._exe_for_pid(pid.value)
+
     def lock_states(self):
         return {name: bool(U.GetKeyState(vk) & 1) for name, vk, _ in LOCK_KEYS}
 
@@ -455,24 +660,15 @@ class WindowsBackend(BaseBackend):
 
     def foreground(self):
         hwnd = U.GetForegroundWindow()
-        if not hwnd:
+        if not hwnd or hwnd == self.capture_window:
             return "", False
         class_name = C.create_unicode_buffer(256)
         U.GetClassNameW(hwnd, class_name, 256)
-        if class_name.value in {"Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd"}:
+        if class_name.value in DESKTOP_CLASSES:
             return "", False
         pid = W.DWORD()
         U.GetWindowThreadProcessId(hwnd, C.byref(pid))
-        exe = ""
-        handle = K.OpenProcess(0x1000, False, pid)
-        if handle:
-            try:
-                text = C.create_unicode_buffer(32768)
-                size = W.DWORD(len(text))
-                if K.QueryFullProcessImageNameW(handle, 0, text, C.byref(size)):
-                    exe = text.value.rsplit("\\", 1)[-1]
-            finally:
-                K.CloseHandle(handle)
+        exe = self._exe_for_pid(pid)
         rect = W.RECT()
         info = MonitorInfo(cbSize=C.sizeof(MonitorInfo))
         monitor = U.MonitorFromWindow(hwnd, 2)

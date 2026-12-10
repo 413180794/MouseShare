@@ -8,6 +8,7 @@ from .keymap import parse_passthrough_triggers
 MARKER = 0x4D534852
 CTRL = {224, 228}
 ALT = {226, 230}
+MODIFIERS = frozenset(range(224, 232))
 
 
 class BaseBackend:
@@ -195,6 +196,26 @@ class BaseBackend:
     def sync_locks(self, states):
         """Align local toggle-key states with the remote controller on entry."""
         return None
+
+    def active_modifiers(self):
+        """Return currently held physical modifier HID codes (224..231)."""
+        return sorted(key for key in self.keys if key in MODIFIERS)
+
+    def sync_modifiers(self, modifiers):
+        """Reset any lingering injected keys and align receiver modifiers on entry."""
+        desired = [code for code in (modifiers or ()) if code in MODIFIERS]
+        with self.inject_lock:
+            self.release_all()
+            for code in desired:
+                self.key(code, True)
+
+    def is_elevated(self):
+        """Return True when this backend runs with elevated OS privileges."""
+        return False
+
+    def foreground_elevated(self):
+        """Return (elevated, exe_name) when foreground window outranks this process."""
+        return False, ""
 
     def clipboard_shortcut(self, action):
         # A clipboard callback runs on the GUI thread while the input owner can

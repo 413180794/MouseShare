@@ -77,6 +77,12 @@ def valid_input(message):
                 or not locks or not set(locks).issubset(LOCK_NAMES)
                 or not all(type(value) is bool for value in locks.values())):
             return False
+    if 'modifiers' in message:
+        modifiers = message['modifiers']
+        if (kind != 'enter' or not isinstance(modifiers, list)
+                or len(modifiers) > 8
+                or not all(type(code) is int and 224 <= code <= 231 for code in modifiers)):
+            return False
     if kind == 'screen':
         from .displays import validate_screen
         return bool(validate_screen(message.get('screen')))

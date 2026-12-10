@@ -243,6 +243,13 @@ def _glyph(kind, color, size):
         p.drawArc(QRectF(8, 4, 8, 12), 0, 180 * 16)
         p.drawLine(QPointF(8, 10), QPointF(8, 10.5))
         p.drawLine(QPointF(16, 10), QPointF(16, 10.5))
+    elif kind == "update":
+        p.drawArc(QRectF(4, 4, 16, 16), 35 * 16, 290 * 16)
+        p.drawLine(QPointF(16.5, 4.5), QPointF(19.5, 7.2))
+        p.drawLine(QPointF(19.5, 7.2), QPointF(16.2, 8.6))
+        p.drawLine(QPointF(12, 8.5), QPointF(12, 15.5))
+        p.drawLine(QPointF(9.5, 13), QPointF(12, 15.5))
+        p.drawLine(QPointF(14.5, 13), QPointF(12, 15.5))
     p.end()
     pix.setDevicePixelRatio(2)
     return pix

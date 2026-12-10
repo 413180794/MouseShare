@@ -547,3 +547,165 @@ def test_windows_numlock_sync_numpad_digits_and_navigation_isolation(tmp_path, m
     assert b_locks[0x90] is True
     assert [(s, ext, down) for s, ext, down, _ in b_sent] == [(0x45, False, True), (0x45, False, False)]
 
+
+def test_windows_capture_switches_foreground_to_hidden_window_and_restores_on_return(tmp_path, monkeypatch):
+    from mouseshare.input.windows import (
+        MNC_CLOSE, SC_KEYMENU, SW_SHOW, U, WM_MENUCHAR, WM_SYSCOMMAND,
+    )
+
+    engine, backend, hook, raw, drain, cursor, messages = source(tmp_path, monkeypatch)
+    game_hwnd = 0x1001
+    capture_hwnd = 0x2002
+    backend.capture_window = capture_hwnd
+    backend.thread_id = 0  # Execute synchronously on current thread in unit test.
+
+    state = {'fg': game_hwnd, 'shown': False, 'attach_log': [], 'first_set_fg_rejected': True}
+    monkeypatch.setattr(U, 'GetForegroundWindow', lambda: state['fg'])
+    monkeypatch.setattr(U, 'GetWindowThreadProcessId', lambda hwnd, pid_ptr=None: 777 if hwnd == game_hwnd else 888)
+    monkeypatch.setattr(U, 'ShowWindow', lambda hwnd, cmd: state.update(shown=(cmd == SW_SHOW)) or 1)
+    monkeypatch.setattr(U, 'IsWindow', lambda hwnd: hwnd in (game_hwnd, capture_hwnd))
+    monkeypatch.setattr(U, 'IsWindowVisible', lambda hwnd: hwnd == game_hwnd)
+    monkeypatch.setattr(U, 'BringWindowToTop', lambda hwnd: 1)
+    monkeypatch.setattr(U, 'SetActiveWindow', lambda hwnd: hwnd)
+    monkeypatch.setattr(U, 'SetFocus', lambda hwnd: hwnd)
+
+    def fake_attach(a, b, flag):
+        state['attach_log'].append((a, b, bool(flag)))
+        return 1
+
+    def fake_set_fg(hwnd):
+        # First direct SetForegroundWindow fails (simulating Windows foreground lock timeout);
+        # second attempt (under AttachThreadInput) succeeds.
+        if hwnd == capture_hwnd and state['first_set_fg_rejected']:
+            state['first_set_fg_rejected'] = False
+            return 0
+        state['fg'] = hwnd
+        return 1
+
+    monkeypatch.setattr(U, 'AttachThreadInput', fake_attach)
+    monkeypatch.setattr(U, 'SetForegroundWindow', fake_set_fg)
+    monkeypatch.setattr(U, 'GetAsyncKeyState', lambda vk: 0)
+
+    # Cross from A's game to B -> capture_window takes foreground via AttachThreadInput fallback.
+    hook(*cursor)
+    raw(10, 0)
+    drain()
+    assert backend.captured and state['shown'] is True
+    assert state['fg'] == capture_hwnd
+    assert backend.focus_switches == 1
+    assert any(flag is True for _, _, flag in state['attach_log'])
+    assert state['attach_log'][-1][2] is False  # Always detached cleanly!
+
+    # Capture window itself ignores foreground game checks and suppresses Alt system menu / beep.
+    assert backend.foreground() == ("", False)
+    assert backend.window_proc(capture_hwnd, WM_SYSCOMMAND, SC_KEYMENU, 0) == 0
+    assert backend.window_proc(capture_hwnd, WM_MENUCHAR, 0, 0) == (MNC_CLOSE << 16)
+
+    # Return to A -> capture_window hides and restores previous game foreground window.
+    engine.receive(dict(type='return', position=0.5))
+    assert not backend.captured and state['shown'] is False
+    assert state['fg'] == game_hwnd
+
+    # If user already focused a different window (0x3003) before uncapture, do NOT steal focus back.
+    backend.capture(True)
+    assert state['fg'] == capture_hwnd
+    state['fg'] = 0x3003
+    backend.capture(False)
+    assert state['fg'] == 0x3003
+
+
+def test_windows_reconcile_physical_active_modifiers_and_llkhf_altdown_resync(tmp_path, monkeypatch):
+    from mouseshare.input.windows import KeyHook, U
+
+    engine, backend, hook, raw, drain, cursor, messages = source(tmp_path, monkeypatch)
+    monkeypatch.setattr(U, 'CallNextHookEx', lambda *args: 0)
+    held_vks = set()
+    monkeypatch.setattr(U, 'GetAsyncKeyState', lambda vk: -32768 if vk in held_vks else 0)
+
+    # 1. Stale LAlt (226) and left button (1) in backend state are recovered by reconcile_physical(),
+    #    while an actually held LShift (225 -> VK_LSHIFT 0xA0) is preserved.
+    backend.keys.update({225, 226})
+    backend.buttons.add(1)
+    held_vks.add(0xA0)  # VK_LSHIFT physically down
+    backend.reconcile_physical()
+    assert backend.keys == {225}
+    assert not backend.buttons
+    assert backend.recovered_releases == 2
+
+    # 2. active_modifiers() reflects live GetAsyncKeyState for all 8 modifier keys.
+    held_vks.clear()
+    held_vks.add(0xA4)  # VK_LMENU (LAlt)
+    assert backend.active_modifiers() == [226]
+    assert backend.keys == {226}
+
+    # 3. LLKHF_ALTDOWN (0x20) fallback: if captured and E arrives with LLKHF_ALTDOWN set
+    #    while MouseShare missed the prior Alt keydown, key_proc synthesizes LAlt down first!
+    held_vks.clear()
+    backend.keys.clear()
+    hook(*cursor)
+    raw(10, 0)
+    drain()
+    engine.receive(dict(type='entered'))
+    assert engine.state == 'sending' and backend.captured
+    messages.clear()
+
+    e_with_alt = KeyHook(vkCode=0x45, scanCode=0x12, flags=0x20, dwExtraInfo=0)
+    e_up = KeyHook(vkCode=0x45, scanCode=0x12, flags=0x80, dwExtraInfo=0)
+    alt_up = KeyHook(vkCode=0xA4, scanCode=0x38, flags=0x80, dwExtraInfo=0)
+    assert backend.key_proc(0, 0x0104, ctypes.addressof(e_with_alt)) == 1
+    assert backend.key_proc(0, 0x0101, ctypes.addressof(e_up)) == 1
+    assert backend.key_proc(0, 0x0101, ctypes.addressof(alt_up)) == 1
+    drain()
+    assert backend.alt_resyncs == 1
+    assert messages == [
+        dict(type='key', key=226, down=True),
+        dict(type='key', key=8, down=True),
+        dict(type='key', key=8, down=False),
+        dict(type='key', key=226, down=False),
+    ]
+
+
+def test_windows_foreground_elevated_detection(tmp_path, monkeypatch):
+    import mouseshare.input.windows as native
+    from mouseshare.input.windows import U
+
+    engine, backend, *_ = source(tmp_path, monkeypatch)
+    backend._elevated = False
+    backend.capture_window = 0x2002
+
+    current = {'hwnd': 0x4444, 'cls': 'GameWindow', 'pid': 5555}
+    monkeypatch.setattr(U, 'GetForegroundWindow', lambda: current['hwnd'])
+
+    def fake_class(hwnd, buf, size):
+        buf.value = current['cls']
+        return len(current['cls'])
+
+    def fake_pid(hwnd, pid_ptr):
+        if pid_ptr:
+            ctypes.cast(pid_ptr, ctypes.POINTER(native.W.DWORD)).contents.value = current['pid']
+        return 1
+
+    monkeypatch.setattr(U, 'GetClassNameW', fake_class)
+    monkeypatch.setattr(U, 'GetWindowThreadProcessId', fake_pid)
+    monkeypatch.setattr(native, 'is_pid_elevated', lambda pid, self_elevated=None: pid == 5555)
+    monkeypatch.setattr(backend, '_exe_for_pid', lambda pid: 'mhmain.exe')
+
+    # Unelevated MouseShare + elevated game foreground -> detected!
+    assert backend.foreground_elevated() == (True, 'mhmain.exe')
+
+    # Desktop shell window -> ignored
+    current['cls'] = 'Progman'
+    assert backend.foreground_elevated() == (False, '')
+
+    # Own capture window -> ignored
+    current['cls'] = 'MouseShareRawInput'
+    current['hwnd'] = 0x2002
+    assert backend.foreground_elevated() == (False, '')
+
+    # Elevated MouseShare -> never warns
+    current['hwnd'] = 0x4444
+    current['cls'] = 'GameWindow'
+    backend._elevated = True
+    assert backend.foreground_elevated() == (False, '')
+
+

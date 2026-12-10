@@ -51,6 +51,8 @@ def main():
     parser.add_argument('--run-id', required=True, type=int)
     parser.add_argument('--package-count', type=int, default=8)
     parser.add_argument('--publish', action='store_true')
+    parser.add_argument('--prerelease', action='store_true',
+                        help='Mark published release as pre-release (default: formal release unless tag has a suffix)')
     args = parser.parse_args()
     base = 'repos/'+args.repo
     run = api(base+'/actions/runs/'+str(args.run_id))
@@ -65,12 +67,27 @@ def main():
     if args.publish:
         if not release['draft']:
             raise ValueError('Publish requires a verified draft')
-        subprocess.run(['gh', 'release', 'edit', args.tag, '--repo', args.repo, '--draft=false', '--prerelease'], check=True)
+        is_prerelease = bool(args.prerelease or '-' in args.tag)
+        # Stage 1: publish as pre-release first so assets and digests are verified
+        # on the live public release BEFORE promoting to --latest formal release.
+        subprocess.run([
+            'gh', 'release', 'edit', args.tag, '--repo', args.repo,
+            '--draft=false', '--prerelease=true',
+        ], check=True)
         public = api(base+'/releases/'+str(release['id']))
         try:
             verify(public, args.packages, args.package_count, args.source)
             if public['draft']:
                 raise ValueError('Release remains a draft')
+            if not is_prerelease:
+                subprocess.run([
+                    'gh', 'release', 'edit', args.tag, '--repo', args.repo,
+                    '--prerelease=false', '--latest',
+                ], check=True)
+                public = api(base+'/releases/'+str(release['id']))
+                verify(public, args.packages, args.package_count, args.source)
+                if public['draft'] or public['prerelease']:
+                    raise ValueError('Release failed to promote to formal latest')
         except Exception:
             subprocess.run(['gh', 'release', 'edit', args.tag, '--repo', args.repo, '--draft=true'], check=True)
             raise
