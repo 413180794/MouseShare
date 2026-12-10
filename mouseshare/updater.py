@@ -4,6 +4,7 @@ from __future__ import annotations
 import dataclasses
 import hashlib
 import hmac
+import io
 import json
 import os
 import platform
@@ -533,9 +534,11 @@ def download_and_verify(
         raise
 
 
-def _safe_extract_zip(zip_path: Path, dest_dir: Path) -> None:
+def _safe_extract_zip_bytes(zip_bytes: bytes, dest_dir: Path) -> dict[Path, str]:
+    """Safely extract in-memory verified ZIP bytes and compute per-file SHA-256 directly from those bytes."""
     root = dest_dir.resolve()
-    with zipfile.ZipFile(zip_path, "r") as archive:
+    extracted_hashes: dict[Path, str] = {}
+    with zipfile.ZipFile(io.BytesIO(zip_bytes), "r") as archive:
         for info in archive.infolist():
             member = info.filename.replace("\\", "/")
             if not member or member.startswith("/") or ".." in Path(member).parts:
@@ -545,15 +548,20 @@ def _safe_extract_zip(zip_path: Path, dest_dir: Path) -> None:
             target = (root / member).resolve()
             if root != target and root not in target.parents:
                 raise UpdateError(tr('更新压缩包路径异常，已中止更新'))
-        archive.extractall(root)
+        for info in archive.infolist():
+            member = info.filename.replace("\\", "/")
+            target = (root / member).resolve()
+            if info.is_dir():
+                target.mkdir(parents=True, exist_ok=True)
+                continue
+            target.parent.mkdir(parents=True, exist_ok=True)
+            data = archive.read(info)
+            extracted_hashes[target] = hashlib.sha256(data).hexdigest()
+            target.write_bytes(data)
+    return extracted_hashes
 
 
-def stage_portable_zip(zip_path: Path, stage_dir: Path) -> Path:
-    """Extract a verified Windows portable ZIP and return the folder containing MouseShare.exe."""
-    if stage_dir.exists():
-        shutil.rmtree(stage_dir, ignore_errors=True)
-    stage_dir.mkdir(parents=True, exist_ok=True)
-    _safe_extract_zip(zip_path, stage_dir)
+def _find_portable_payload_root(stage_dir: Path) -> Path:
     if (stage_dir / "MouseShare.exe").is_file():
         return stage_dir
     nested = stage_dir / "MouseShare"
@@ -563,6 +571,38 @@ def stage_portable_zip(zip_path: Path, stage_dir: Path) -> Path:
         if candidate.is_dir() and (candidate / "MouseShare.exe").is_file():
             return candidate
     raise UpdateError(tr('更新包中未找到 MouseShare.exe，已中止更新'))
+
+
+def stage_portable_zip(zip_path: Path, stage_dir: Path) -> Path:
+    """Extract a Windows portable ZIP and return the folder containing MouseShare.exe."""
+    if stage_dir.exists():
+        shutil.rmtree(stage_dir, ignore_errors=True)
+    stage_dir.mkdir(parents=True, exist_ok=True)
+    _safe_extract_zip_bytes(zip_path.read_bytes(), stage_dir)
+    return _find_portable_payload_root(stage_dir)
+
+
+def stage_verified_portable_zip(
+    zip_path: Path, stage_dir: Path, expected_sha256: str,
+) -> tuple[Path, dict[str, str]]:
+    """Verify ZIP SHA-256 in memory, extract from those exact bytes, and bind manifest hashes to them."""
+    expected = expected_sha256.strip().lower()
+    if not _SHA256_RE.match(expected):
+        raise UpdateError(tr('下载文件 SHA-256 二次校验失败，已中止更新'))
+    zip_bytes = zip_path.read_bytes()
+    actual = hashlib.sha256(zip_bytes).hexdigest()
+    if not hmac.compare_digest(actual, expected):
+        raise UpdateError(tr('下载文件 SHA-256 二次校验失败，已中止更新'))
+    if stage_dir.exists():
+        shutil.rmtree(stage_dir, ignore_errors=True)
+    stage_dir.mkdir(parents=True, exist_ok=True)
+    extracted_hashes = _safe_extract_zip_bytes(zip_bytes, stage_dir)
+    payload_root = _find_portable_payload_root(stage_dir).resolve()
+    file_hashes: dict[str, str] = {}
+    for file_path, digest in sorted(extracted_hashes.items()):
+        if payload_root in file_path.parents:
+            file_hashes[file_path.relative_to(payload_root).as_posix()] = digest
+    return payload_root, file_hashes
 
 
 def _safe_extract_tar(tar_path: Path, dest_dir: Path) -> None:
@@ -600,11 +640,14 @@ def _ps_quote(value: str | Path) -> str:
 
 # Static PowerShell sidecar script: ZERO string interpolation of paths or user values.
 # All parameters arrive via UTF-8 JSON file verified against immutable CLI -ParamsSha256,
-# and the downloaded package + every staged portable file are re-hashed right before use.
+# early-exit paths always relaunch -FallbackExe after -ParentPid exits, and portable updates
+# monitor the newly launched process and roll back automatically if it crashes on startup.
 WINDOWS_SIDECAR_SCRIPT = """param(
   [Parameter(Mandatory=$true)][string]$ParamsFile,
   [Parameter(Mandatory=$true)][string]$ParamsSha256,
-  [Parameter(Mandatory=$true)][string]$ExpectedSha256
+  [Parameter(Mandatory=$true)][string]$ExpectedSha256,
+  [Parameter(Mandatory=$true)][string]$FallbackExe,
+  [Parameter(Mandatory=$true)][int]$ParentPid
 )
 $ErrorActionPreference = 'Stop'
 
@@ -618,6 +661,14 @@ function Write-UpdateLog([string]$LogPath, [string]$Message) {
     $stamp = Get-Date -Format 'yyyy-MM-dd HH:mm:ss'
     Add-Content -LiteralPath $LogPath -Value ($stamp + ' ' + $Message) -Encoding UTF8
   } catch {}
+}
+
+function Wait-ParentExit([int]$PidToWait) {
+  for ($i = 0; $i -lt 120; $i++) {
+    if (-not (Get-Process -Id $PidToWait -ErrorAction SilentlyContinue)) { break }
+    Start-Sleep -Milliseconds 250
+  }
+  Start-Sleep -Milliseconds 300
 }
 
 function Remove-PathWithRetry([string]$Target, [string]$StaleDir, [string]$LeafName) {
@@ -638,7 +689,7 @@ function Remove-PathWithRetry([string]$Target, [string]$StaleDir, [string]$LeafN
   }
 }
 
-function Restore-BackupItems([string]$AppDir, [string]$BackupDir, [string]$StaleDir, [string[]]$Copied, [string[]]$Moved) {
+function Restore-BackupItems([string]$AppDir, [string]$BackupDir, [string]$StaleDir, [string[]]$Copied, [string[]]$Moved, [string]$LogPath) {
   $toClean = @()
   foreach ($n in $Copied) { if ($toClean -notcontains $n) { $toClean += $n } }
   foreach ($n in $Moved) { if ($toClean -notcontains $n) { $toClean += $n } }
@@ -649,6 +700,10 @@ function Restore-BackupItems([string]$AppDir, [string]$BackupDir, [string]$Stale
     $bak = Join-Path $BackupDir $name
     $dst = Join-Path $AppDir $name
     if (Test-Path -LiteralPath $bak) {
+      if (Test-Path -LiteralPath $dst) {
+        Write-UpdateLog $LogPath ('Rollback skipped existing locked target to avoid nesting: ' + $dst)
+        continue
+      }
       for ($attempt = 0; $attempt -lt 10; $attempt++) {
         try {
           Move-Item -LiteralPath $bak -Destination $dst -Force -ErrorAction Stop
@@ -662,44 +717,71 @@ function Restore-BackupItems([string]$AppDir, [string]$BackupDir, [string]$Stale
   Remove-Item -LiteralPath $BackupDir -Recurse -Force -ErrorAction SilentlyContinue
 }
 
-function Start-MouseShare([string]$ExePath, [string]$NoticeCode) {
-  if (-not (Test-Path -LiteralPath $ExePath)) { return $false }
+function Start-MouseShareProcess([string]$ExePath, [string]$NoticeCode) {
+  if (-not $ExePath -or -not (Test-Path -LiteralPath $ExePath)) { return $null }
   try {
     if ($NoticeCode) {
-      Start-Process -FilePath $ExePath -ArgumentList @('--update-notice', $NoticeCode) -ErrorAction Stop | Out-Null
-    } else {
-      Start-Process -FilePath $ExePath -ErrorAction Stop | Out-Null
+      return Start-Process -FilePath $ExePath -ArgumentList @('--update-notice', $NoticeCode) -PassThru -ErrorAction Stop
     }
-    return $true
+    return Start-Process -FilePath $ExePath -PassThru -ErrorAction Stop
   } catch {
-    return $false
+    return $null
   }
 }
 
-if (-not (Test-Path -LiteralPath $ParamsFile)) { exit 2 }
-if ((Get-Sha256Hex $ParamsFile) -ne $ParamsSha256.ToLowerInvariant()) { exit 3 }
+function Confirm-NewProcessHealthy($Proc, [int]$WaitMs) {
+  if ($null -eq $Proc) { return $false }
+  $elapsed = 0
+  while ($elapsed -lt $WaitMs) {
+    try { $Proc.Refresh() } catch {}
+    if ($Proc.HasExited) {
+      return ($Proc.ExitCode -eq 0)
+    }
+    Start-Sleep -Milliseconds 100
+    $elapsed += 100
+  }
+  return $true
+}
 
-$cfg = Get-Content -LiteralPath $ParamsFile -Raw -Encoding UTF8 | ConvertFrom-Json
-$parentPid = [int]$cfg.parent_pid
+# Early-exit paths: ALWAYS wait for parent exit and relaunch $FallbackExe so app never disappears.
+if (-not (Test-Path -LiteralPath $ParamsFile)) {
+  Wait-ParentExit $ParentPid
+  Start-MouseShareProcess $FallbackExe 'failed' | Out-Null
+  exit 2
+}
+if ((Get-Sha256Hex $ParamsFile) -ne $ParamsSha256.ToLowerInvariant()) {
+  Wait-ParentExit $ParentPid
+  Start-MouseShareProcess $FallbackExe 'hash_mismatch' | Out-Null
+  exit 3
+}
+
+$cfg = $null
+try {
+  $cfg = Get-Content -LiteralPath $ParamsFile -Raw -Encoding UTF8 | ConvertFrom-Json
+} catch {
+  Wait-ParentExit $ParentPid
+  Start-MouseShareProcess $FallbackExe 'failed' | Out-Null
+  exit 4
+}
+
 $mode = [string]$cfg.mode
 $appDir = [string]$cfg.app_dir
 $packagePath = [string]$cfg.package_path
 $logPath = [string]$cfg.log_path
 $statusFile = [string]$cfg.status_file
+$healthWaitMs = 3000
+if ($cfg.PSObject.Properties.Name -contains 'health_wait_ms' -and [int]$cfg.health_wait_ms -gt 0) {
+  $healthWaitMs = [int]$cfg.health_wait_ms
+}
 $relaunchExe = Join-Path $appDir 'MouseShare.exe'
 $status = 'failed'
-$backupDir = Join-Path $appDir ('.mouseshare_update_backup_' + $parentPid)
-$staleDir = Join-Path $appDir ('.mouseshare_update_stale_' + $parentPid)
+$backupDir = Join-Path $appDir ('.mouseshare_update_backup_' + $ParentPid)
+$staleDir = Join-Path $appDir ('.mouseshare_update_stale_' + $ParentPid)
 $moved = @()
 $copied = @()
 
-Write-UpdateLog $logPath ('Sidecar started mode=' + $mode + ' parentPid=' + $parentPid)
-
-for ($i = 0; $i -lt 120; $i++) {
-  if (-not (Get-Process -Id $parentPid -ErrorAction SilentlyContinue)) { break }
-  Start-Sleep -Milliseconds 250
-}
-Start-Sleep -Milliseconds 300
+Write-UpdateLog $logPath ('Sidecar started mode=' + $mode + ' parentPid=' + $ParentPid)
+Wait-ParentExit $ParentPid
 
 try {
   # Re-verify downloaded package SHA-256 right before execution (closes elevated TOCTOU window).
@@ -784,7 +866,7 @@ try {
         $status = 'ok'
       } catch {
         Write-UpdateLog $logPath ('Portable replace failed, rolling back: ' + $_.Exception.Message)
-        Restore-BackupItems $appDir $backupDir $staleDir $copied $moved
+        Restore-BackupItems $appDir $backupDir $staleDir $copied $moved $logPath
         if ($moved.Count -gt 0) { $status = 'rolled_back' } else { $status = 'failed' }
       }
     }
@@ -795,30 +877,44 @@ try {
 } catch {
   Write-UpdateLog $logPath ('Sidecar unexpected error: ' + $_.Exception.Message)
   if ($moved.Count -gt 0) {
-    Restore-BackupItems $appDir $backupDir $staleDir $copied $moved
+    Restore-BackupItems $appDir $backupDir $staleDir $copied $moved $logPath
     $status = 'rolled_back'
   }
 } finally {
+  if ($status -eq 'ok') {
+    $child = Start-MouseShareProcess $relaunchExe ''
+    if ($mode -eq 'windows_portable' -and $moved.Count -gt 0) {
+      $healthy = Confirm-NewProcessHealthy $child $healthWaitMs
+      if (-not $healthy) {
+        Write-UpdateLog $logPath 'New portable MouseShare.exe failed or crashed on startup; rolling back to backup'
+        Start-Sleep -Milliseconds 300
+        Restore-BackupItems $appDir $backupDir $staleDir $copied $moved $logPath
+        $status = 'rolled_back'
+        Start-MouseShareProcess $relaunchExe 'rolled_back' | Out-Null
+      }
+    } elseif ($null -eq $child) {
+      Start-MouseShareProcess $FallbackExe 'failed' | Out-Null
+    }
+  } else {
+    $restarted = Start-MouseShareProcess $relaunchExe $status
+    if ($null -eq $restarted -and $FallbackExe -ne $relaunchExe) {
+      Start-MouseShareProcess $FallbackExe $status | Out-Null
+    }
+  }
   if ($statusFile) {
     try { Set-Content -LiteralPath $statusFile -Value $status -Encoding UTF8 } catch {}
   }
-  Write-UpdateLog $logPath ('Sidecar finishing status=' + $status)
-  if ($status -eq 'ok') {
-    $launched = Start-MouseShare $relaunchExe ''
-    if (-not $launched -and $mode -eq 'windows_portable' -and $moved.Count -gt 0) {
-      Write-UpdateLog $logPath 'New portable MouseShare.exe failed to launch; rolling back to backup'
-      Restore-BackupItems $appDir $backupDir $staleDir $copied $moved
-      $status = 'rolled_back'
-      if ($statusFile) {
-        try { Set-Content -LiteralPath $statusFile -Value $status -Encoding UTF8 } catch {}
-      }
-      Start-MouseShare $relaunchExe 'rolled_back' | Out-Null
-    }
-  } else {
-    Start-MouseShare $relaunchExe $status | Out-Null
-  }
+  Write-UpdateLog $logPath ('Sidecar finished status=' + $status)
 }
 """
+
+
+def _windows_powershell_exe() -> str:
+    if sys.platform == "win32":
+        candidate = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32/WindowsPowerShell/v1.0/powershell.exe"
+        if candidate.is_file():
+            return str(candidate)
+    return "powershell.exe"
 
 
 def write_windows_sidecar(
@@ -826,6 +922,8 @@ def write_windows_sidecar(
     work_dir: Path,
     params: dict,
     expected_sha256: str,
+    fallback_exe: Path,
+    parent_pid: int,
 ) -> tuple[Path, Path, list[str]]:
     """Write static `apply_update.ps1` + JSON `update_params.json` and return PowerShell argv."""
     work_dir.mkdir(parents=True, exist_ok=True)
@@ -836,7 +934,7 @@ def write_windows_sidecar(
     params_path.write_bytes(params_bytes)
     params_sha = hashlib.sha256(params_bytes).hexdigest()
     cmd = [
-        "powershell.exe",
+        _windows_powershell_exe(),
         "-NoProfile",
         "-NonInteractive",
         "-ExecutionPolicy",
@@ -851,6 +949,10 @@ def write_windows_sidecar(
         params_sha,
         "-ExpectedSha256",
         expected_sha256.strip().lower(),
+        "-FallbackExe",
+        str(fallback_exe),
+        "-ParentPid",
+        str(int(parent_pid)),
     ]
     return script_path, params_path, cmd
 
@@ -952,12 +1054,13 @@ def launch_update(
             }
             _, _, cmd = write_windows_sidecar(
                 work_dir=work_dir, params=params, expected_sha256=expected,
+                fallback_exe=mode.executable, parent_pid=pid,
             )
             runner(cmd, close_fds=True, creationflags=creationflags)
             return True, tr('校验通过，正在启动安装程序并重启 MouseShare…')
         if verified_file.suffix.lower() == ".zip":
             stage_root = work_dir / "staged"
-            payload_dir = stage_portable_zip(verified_file, stage_root)
+            payload_dir, file_hashes = stage_verified_portable_zip(verified_file, stage_root, expected)
             params = {
                 "parent_pid": pid,
                 "mode": "windows_portable",
@@ -965,12 +1068,14 @@ def launch_update(
                 "package_path": str(verified_file),
                 "payload_dir": str(payload_dir),
                 "stage_root": str(stage_root),
-                "file_hashes": directory_file_hashes(payload_dir),
+                "file_hashes": file_hashes,
+                "health_wait_ms": 3000,
                 "log_path": str(work_dir / "update.log"),
                 "status_file": str(work_dir / "update.status"),
             }
             _, _, cmd = write_windows_sidecar(
                 work_dir=work_dir, params=params, expected_sha256=expected,
+                fallback_exe=mode.executable, parent_pid=pid,
             )
             runner(cmd, close_fds=True, creationflags=creationflags)
             return True, tr('校验通过，正在替换文件并重启 MouseShare…')

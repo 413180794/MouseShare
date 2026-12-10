@@ -44,6 +44,7 @@ from mouseshare.updater import (
     resolve_expected_sha256,
     select_asset,
     stage_portable_zip,
+    stage_verified_portable_zip,
 )
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -221,11 +222,12 @@ def test_s1_check_for_update_formal_releases_list_fallback_and_atom_fallback(tmp
     assert res_fb.status == "update_available" and res_fb.release.version == "0.8.2"
     assert resolve_expected_sha256(res_fb.asset, "") == digest
 
-    # 5. Release workflows publish formal releases (not forced --prerelease) for regular version tags
+    # 5. N1 & N2: build.yml never auto-promotes unverified tags to --latest (creates --draft),
+    #    while verify_release.py promotes only after live verification in pre-release state.
     build_yml = (ROOT / ".github/workflows/build.yml").read_text(encoding="utf-8")
-    assert "--latest" in build_yml
+    assert "--draft" in build_yml and "--latest" not in build_yml
     verify_py = (ROOT / "scripts/verify_release.py").read_text(encoding="utf-8")
-    assert "'--prerelease=false'" in verify_py
+    assert "'--prerelease=true'" in verify_py and "'--prerelease=false', '--latest'" in verify_py
 
 
 def test_sha256_parsing_cross_check_download_and_failure_modes(tmp_path):
@@ -321,8 +323,11 @@ def test_s2_s3_s4_s5_sidecar_json_params_rehash_quotes_and_rollback(tmp_path):
     )
     assert should_quit is True
     cmd, _ = spawned[0]
-    assert cmd[0] == "powershell.exe"
+    assert cmd[0].lower().endswith("powershell.exe")
     assert "-ParamsFile" in cmd and "-ParamsSha256" in cmd and "-ExpectedSha256" in cmd
+    assert "-FallbackExe" in cmd and "-ParentPid" in cmd
+    assert cmd[cmd.index("-FallbackExe") + 1] == str(port_mode.executable)
+    assert cmd[cmd.index("-ParentPid") + 1] == "4321"
     params_path = Path(cmd[cmd.index("-ParamsFile") + 1])
     params_sha = cmd[cmd.index("-ParamsSha256") + 1]
     expected_arg = cmd[cmd.index("-ExpectedSha256") + 1]
@@ -332,6 +337,7 @@ def test_s2_s3_s4_s5_sidecar_json_params_rehash_quotes_and_rollback(tmp_path):
     assert params["parent_pid"] == 4321
     assert params["mode"] == "windows_portable"
     assert params["app_dir"] == str(app_dir)
+    assert params["health_wait_ms"] == 3000
     assert params["file_hashes"] == {
         "MouseShare.exe": hashlib.sha256(b"new-exe").hexdigest(),
         "_internal/core.dll": hashlib.sha256(b"new-dll").hexdigest(),
@@ -341,6 +347,16 @@ def test_s2_s3_s4_s5_sidecar_json_params_rehash_quotes_and_rollback(tmp_path):
     assert "O’Brien" not in script_text
     assert script_text.replace("\r\n", "\n") == WINDOWS_SIDECAR_SCRIPT
 
+    # N4: stage_verified_portable_zip hashes directly from verified ZIP bytes and rejects bad zip hash
+    p_root, p_hashes = stage_verified_portable_zip(good_zip, tmp_path / "stage_verified", zip_sha)
+    assert (p_root / "MouseShare.exe").is_file()
+    assert p_hashes == {
+        "MouseShare.exe": hashlib.sha256(b"new-exe").hexdigest(),
+        "_internal/core.dll": hashlib.sha256(b"new-dll").hexdigest(),
+    }
+    with pytest.raises(UpdateError):
+        stage_verified_portable_zip(good_zip, tmp_path / "stage_bad", "0" * 64)
+
     # S5: launch_update rejects tampered file on secondary SHA-256 check
     with pytest.raises(UpdateError):
         launch_update(
@@ -349,7 +365,8 @@ def test_s2_s3_s4_s5_sidecar_json_params_rehash_quotes_and_rollback(tmp_path):
             spawn=lambda cmd, **kw: None,
         )
 
-    # S2: Installer sidecar handles UAC cancel (1223), uses $setupArgs (not $args), and relaunches
+    # S2 & N3: Installer sidecar handles UAC cancel (1223), early-exit fallback relaunch,
+    #          and crash-on-startup rollback with no-nesting guard
     setup_exe = tmp_path / "MouseShare-0.8.0-Windows-x64-Setup.exe"
     setup_exe.write_bytes(b"setup-binary")
     setup_sha = file_sha256(setup_exe)
@@ -365,12 +382,97 @@ def test_s2_s3_s4_s5_sidecar_json_params_rehash_quotes_and_rollback(tmp_path):
     assert inst_params["mode"] == "windows_installer" and inst_params["parent_pid"] == 9876
     assert "$setupArgs" in WINDOWS_SIDECAR_SCRIPT and "$args =" not in WINDOWS_SIDECAR_SCRIPT
     assert "1223" in WINDOWS_SIDECAR_SCRIPT and "--update-notice" in WINDOWS_SIDECAR_SCRIPT
-    assert "Restore-BackupItems" in WINDOWS_SIDECAR_SCRIPT
+    assert "Confirm-NewProcessHealthy" in WINDOWS_SIDECAR_SCRIPT
+    assert "Start-MouseShareProcess $FallbackExe" in WINDOWS_SIDECAR_SCRIPT
+    assert "Rollback skipped existing locked target to avoid nesting" in WINDOWS_SIDECAR_SCRIPT
 
     # Source mode never overwrites files
     src_mode = InstallMode("win32", "x64", "source", app_dir, app_dir / "python.exe", False)
     should_quit, _ = launch_update(good_zip, src_mode, tmp_path / "work_src")
     assert should_quit is False
+
+
+def test_n2_verify_release_two_stage_publish_and_rollback_on_bad_public_asset(tmp_path, monkeypatch):
+    import importlib.util
+    import sys
+
+    spec = importlib.util.spec_from_file_location("verify_release_mod", ROOT / "scripts/verify_release.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    pkg_dir = tmp_path / "pkgs"
+    pkg_dir.mkdir()
+    pkg = pkg_dir / "MouseShare-0.8.0-Windows-x64-portable.zip"
+    pkg.write_bytes(b"pkg-bytes")
+    pkg_hash = hashlib.sha256(b"pkg-bytes").hexdigest()
+    sums = pkg_dir / "SHA256SUMS.txt"
+    sums.write_text(f"{pkg_hash}  {pkg.name}\n", encoding="utf-8")
+    sums_hash = hashlib.sha256(sums.read_bytes()).hexdigest()
+
+    source_sha = "1" * 40
+    state = {"draft": True, "prerelease": True, "corrupt_after_stage1": False}
+    gh_calls = []
+
+    def make_release_obj():
+        bad_digest = "0" * 64 if state["corrupt_after_stage1"] and not state["draft"] else pkg_hash
+        return {
+            "id": 99,
+            "tag_name": "v0.8.0",
+            "draft": state["draft"],
+            "prerelease": state["prerelease"],
+            "target_commitish": source_sha,
+            "assets": [
+                {"name": pkg.name, "state": "uploaded", "digest": f"sha256:{bad_digest}"},
+                {"name": "SHA256SUMS.txt", "state": "uploaded", "digest": f"sha256:{sums_hash}"},
+            ],
+        }
+
+    def fake_api(path):
+        if "/actions/runs/" in path:
+            return {"status": "completed", "conclusion": "success", "head_sha": source_sha}
+        if path.endswith("/releases?per_page=100"):
+            return [{"id": 99, "tag_name": "v0.8.0"}]
+        if path.endswith("/releases/99"):
+            return make_release_obj()
+        raise AssertionError(f"Unexpected api call: {path}")
+
+    def fake_run(cmd, check=True):
+        gh_calls.append(cmd)
+        if "--draft=false" in cmd:
+            state["draft"] = False
+        if "--draft=true" in cmd:
+            state["draft"] = True
+        if "--prerelease=true" in cmd:
+            state["prerelease"] = True
+        if "--prerelease=false" in cmd:
+            state["prerelease"] = False
+
+    monkeypatch.setattr(mod, "api", fake_api)
+    monkeypatch.setattr(mod.subprocess, "run", fake_run)
+    monkeypatch.setattr(
+        sys, "argv",
+        ["verify_release.py", "v0.8.0", str(pkg_dir), "--source", source_sha,
+         "--run-id", "42", "--package-count", "1", "--publish"],
+    )
+
+    # Happy path: Stage 1 publishes as prerelease -> verifies -> Stage 2 promotes to --latest formal release.
+    mod.main()
+    assert len(gh_calls) == 2
+    assert "--draft=false" in gh_calls[0] and "--prerelease=true" in gh_calls[0]
+    assert "--latest" not in gh_calls[0]
+    assert "--prerelease=false" in gh_calls[1] and "--latest" in gh_calls[1]
+    assert state["draft"] is False and state["prerelease"] is False
+
+    # Failure during Stage 1 public verification -> reverts to draft and NEVER calls --latest!
+    state.update(draft=True, prerelease=True, corrupt_after_stage1=True)
+    gh_calls.clear()
+    with pytest.raises(ValueError, match="Server checksum"):
+        mod.main()
+    assert len(gh_calls) == 2
+    assert "--prerelease=true" in gh_calls[0] and "--latest" not in gh_calls[0]
+    assert "--draft=true" in gh_calls[1]
+    assert not any("--latest" in c for c in gh_calls)
+    assert state["draft"] is True
 
 
 def test_cleanup_after_update_prunes_backups_and_old_downloads(tmp_path):

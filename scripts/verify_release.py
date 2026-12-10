@@ -68,19 +68,26 @@ def main():
         if not release['draft']:
             raise ValueError('Publish requires a verified draft')
         is_prerelease = bool(args.prerelease or '-' in args.tag)
-        edit_cmd = [
+        # Stage 1: publish as pre-release first so assets and digests are verified
+        # on the live public release BEFORE promoting to --latest formal release.
+        subprocess.run([
             'gh', 'release', 'edit', args.tag, '--repo', args.repo,
-            '--draft=false',
-            '--prerelease=true' if is_prerelease else '--prerelease=false',
-        ]
-        if not is_prerelease:
-            edit_cmd.append('--latest')
-        subprocess.run(edit_cmd, check=True)
+            '--draft=false', '--prerelease=true',
+        ], check=True)
         public = api(base+'/releases/'+str(release['id']))
         try:
             verify(public, args.packages, args.package_count, args.source)
             if public['draft']:
                 raise ValueError('Release remains a draft')
+            if not is_prerelease:
+                subprocess.run([
+                    'gh', 'release', 'edit', args.tag, '--repo', args.repo,
+                    '--prerelease=false', '--latest',
+                ], check=True)
+                public = api(base+'/releases/'+str(release['id']))
+                verify(public, args.packages, args.package_count, args.source)
+                if public['draft'] or public['prerelease']:
+                    raise ValueError('Release failed to promote to formal latest')
         except Exception:
             subprocess.run(['gh', 'release', 'edit', args.tag, '--repo', args.repo, '--draft=true'], check=True)
             raise

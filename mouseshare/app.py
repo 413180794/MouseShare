@@ -162,13 +162,7 @@ class MainWindow(QMainWindow):
                 self.discovery.start()
             except OSError:
                 self.notice(tr('共享端口 24872 被占用。请检查是否运行了另一份 MouseShare。'))
-            threading.Thread(
-                target=cleanup_after_update,
-                args=(self.settings.directory,),
-                kwargs={"current_version": __version__},
-                daemon=True,
-                name="update-cleanup",
-            ).start()
+            QTimer.singleShot(8000, self._schedule_update_cleanup)
             if self.settings.get('auto_check_updates', True):
                 QTimer.singleShot(4000, lambda: self.check_for_updates(silent=True))
         else:
@@ -1096,6 +1090,17 @@ class MainWindow(QMainWindow):
     def _quit_for_update(self):
         self.shutdown()
         QApplication.instance().quit()
+
+    def _schedule_update_cleanup(self):
+        if self.closed:
+            return
+        threading.Thread(
+            target=cleanup_after_update,
+            args=(self.settings.directory,),
+            kwargs={"current_version": __version__},
+            daemon=True,
+            name="update-cleanup",
+        ).start()
 
     def open_update_dialog(self, *, start_check=False):
         if self.update_dialog is None:
