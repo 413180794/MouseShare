@@ -652,7 +652,8 @@ def test_macro_modifier_routing_is_decided_by_event_order_without_timers():
     assert inj(227, False) == 'peer'
     assert sent() == [(20, True), (20, False), (227, True), (7, True), (7, False), (227, False)]
 
-    # Blind late restore: dropped together with its own release; a new physical press clears it.
+    # Blind late restore: dropped together with its own release. A physical press ends the wait
+    # for a payload, yet the restore stays expected until LWin is pressed again.
     phys(227, True)
     assert inj(227, False) == 'local'
     assert inj(20, True) == 'peer'
@@ -663,8 +664,11 @@ def test_macro_modifier_routing_is_decided_by_event_order_without_timers():
     phys(21, True)
     phys(21, False)
     assert inj(20, False) == 'peer'
-    assert not backend.deferred_downs and not backend.late_restore_keys
+    assert not backend.deferred_downs and backend.late_restore_keys == {227}
     assert sent() == [(20, True), (21, True), (21, False), (20, False)]
+    phys(227, True)
+    assert not backend.late_restore_keys
+    phys(227, False)
 
     # Intentional Win+R after the release, then a restore: no lone Win tap left on B.
     phys(227, True)
@@ -708,6 +712,152 @@ def test_macro_modifier_routing_is_decided_by_event_order_without_timers():
     backend.capture(False)
     assert not (backend.deferred_downs or backend.late_restore_keys or backend.pending_restores
                 or backend.mirrored_keys or backend.passthrough_suppressed_keys)
+
+
+def _macro_routing():
+    emitted = []
+    backend = NullBackend(lambda event: emitted.append(event) or True)
+    backend.configure(forward_injected=True, passthrough_triggers=['LWin', 'RAlt'])
+    backend.capture(True)
+
+    def phys(key, down):
+        event = dict(type='key', key=key, down=down)
+        assert backend.passthrough(event) or backend.physical(event)
+
+    def inj(key, down):
+        event = dict(type='key', key=key, down=down)
+        route = backend.passthrough_injected(event)
+        if route:
+            return route
+        assert backend.forwarded_injected(event)
+        return 'peer'
+
+    def sent():
+        out = [(e['key'], e['down']) for e in emitted]
+        emitted.clear()
+        return out
+
+    def clean():
+        return not (backend.forwarded_keys or backend.passthrough_suppressed_keys or backend.pending_restores
+                    or backend.settled_restores or backend.mirrored_keys or backend.deferred_downs)
+
+    return backend, phys, inj, sent, clean
+
+
+def test_macro_generic_vk_menu_combo_rearms_ralt_family():
+    """G-Mouse style for RAlt: VK_MENU release, Alt+Q, VK_MENU restore -> no lone or stuck LAlt on B."""
+    backend, phys, inj, sent, clean = _macro_routing()
+    phys(230, True)
+    assert inj(226, False) == 'local'
+    assert inj(226, True) == 'peer'
+    assert inj(20, True) == inj(20, False) == 'peer'
+    assert inj(226, False) == 'peer'
+    assert inj(226, True) == 'drop'
+    phys(230, False)
+    assert sent() == [(226, True), (20, True), (20, False), (226, False)]
+    assert clean() and not backend.late_restore_keys
+
+    # The user lets go of RAlt before the restore: LAlt must not stay held on B.
+    phys(230, True)
+    assert inj(226, False) == 'local'
+    assert inj(226, True) == 'peer'
+    assert inj(20, True) == inj(20, False) == 'peer'
+    assert inj(226, False) == 'peer'
+    phys(230, False)
+    assert inj(226, True) == 'drop'
+    assert sent() == [(226, True), (20, True), (20, False), (226, False)]
+    assert not backend.forwarded_keys
+
+
+def test_macro_mirrored_family_key_ends_with_trigger_release():
+    """A mirrored LAlt must not outlive RAlt and misroute the next macro's VK_MENU release."""
+    backend, phys, inj, sent, clean = _macro_routing()
+    phys(230, True)
+    assert inj(230, False) == 'local'
+    assert inj(20, True) == inj(20, False) == 'peer'
+    assert inj(226, True) == 'drop'
+    assert inj(43, True) == inj(43, False) == 'peer'
+    phys(230, False)
+    assert sent() == [(20, True), (20, False), (226, True), (43, True), (43, False), (226, False)]
+    assert not backend.mirrored_keys and not backend.forwarded_keys
+    phys(230, True)
+    assert inj(226, False) == 'local'
+    assert inj(20, True) == inj(20, False) == 'peer'
+    assert inj(226, True) == 'drop'
+    phys(230, False)
+    assert sent() == [(20, True), (20, False)]
+    assert clean()
+
+
+def test_macro_cross_side_restore_released_without_payload_keeps_original_release():
+    """RAlt release, payload, VK_MENU restore+release, user lets go, blind RAlt restore -> B clean."""
+    backend, phys, inj, sent, clean = _macro_routing()
+    phys(230, True)
+    assert inj(230, False) == 'local'
+    assert inj(20, True) == inj(20, False) == 'peer'
+    assert inj(226, True) == 'drop'
+    assert inj(226, False) == 'drop'
+    assert backend.passthrough_suppressed_keys == {230: {'payload_seen': True}}
+    phys(230, False)
+    assert inj(230, True) == 'drop'
+    assert sent() == [(20, True), (20, False)]
+    assert not backend.forwarded_keys
+
+
+def test_macro_restore_release_pair_without_payload_is_a_no_op():
+    """Macro loops (release, payload, restore, release, restore) never give B a lone Win."""
+    backend, phys, inj, sent, clean = _macro_routing()
+    phys(227, True)
+    assert inj(227, False) == 'local'
+    assert inj(20, True) == inj(20, False) == 'peer'
+    assert inj(227, True) == 'local'
+    assert inj(227, False) == 'local'
+    assert inj(227, True) == 'local'
+    phys(227, False)
+    assert sent() == [(20, True), (20, False)]
+    assert clean()
+
+    # Also when a physical press lands between the restore and its release.
+    phys(227, True)
+    assert inj(227, False) == 'local'
+    assert inj(20, True) == inj(20, False) == 'peer'
+    assert inj(227, True) == 'local'
+    phys(4, True)
+    phys(4, False)
+    assert inj(227, False) == 'local'
+    assert inj(227, True) == 'local'
+    assert inj(7, True) == inj(7, False) == 'peer'
+    phys(227, False)
+    assert sent() == [(20, True), (20, False), (4, True), (4, False), (227, True), (7, True), (7, False),
+                      (227, False)]
+    assert clean()
+
+
+def test_macro_slow_blind_restore_after_user_typing_stays_off_peer():
+    """The late restore is expected until the trigger is pressed again, whatever is typed meanwhile."""
+    backend, phys, inj, sent, clean = _macro_routing()
+    phys(227, True)
+    assert inj(227, False) == 'local'
+    assert inj(20, True) == inj(20, False) == 'peer'
+    phys(227, False)
+    phys(4, True)
+    phys(4, False)
+    assert inj(227, True) == 'drop'
+    assert sent() == [(20, True), (20, False), (4, True), (4, False)]
+    assert not backend.forwarded_keys
+    # A later payload after more user input does not pick up that Win.
+    phys(5, True)
+    phys(5, False)
+    assert inj(20, True) == inj(20, False) == 'peer'
+    assert sent() == [(5, True), (5, False), (20, True), (20, False)]
+    # A later macro's Win+D still reaches B whole; a new LWin press ends the expectation.
+    assert inj(227, True) == 'drop'
+    assert inj(7, True) == inj(7, False) == 'peer'
+    assert inj(227, False) == 'peer'
+    assert sent() == [(227, True), (7, True), (7, False), (227, False)]
+    phys(227, True)
+    phys(227, False)
+    assert clean() and not backend.late_restore_keys
 
 
 def test_macro_diagnostics_log_default_off_ui_toggle_and_rotation(tmp_path):

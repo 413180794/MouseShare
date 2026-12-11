@@ -1168,3 +1168,89 @@ def test_windows_macro_modifiers_follow_event_order_not_timers(tmp_path, monkeyp
         assert '0x5BC6' not in text and '密' not in text and '0x51' not in text and '0x41' not in text
     finally:
         macro_log.configure(False)
+
+
+def _ctrl_mask_source(tmp_path, monkeypatch):
+    from mouseshare.input.windows import KeyHook, MouseHook, U
+
+    engine, backend, hook, raw, drain, cursor, messages = source(tmp_path, monkeypatch)
+    monkeypatch.setattr(U, 'CallNextHookEx', lambda *args: 0)
+    monkeypatch.setattr(U, 'MapVirtualKeyW', lambda vk, mode: {0x51: 0x10}.get(vk, 0))
+    monkeypatch.setattr(U, 'GetAsyncKeyState', lambda vk: 0)
+    hook(*cursor)
+    raw(8, 0)
+    drain()
+    engine.receive(dict(type='entered'))
+    assert engine.state == 'sending' and backend.captured
+    messages.clear()
+    backend.configure(forward_injected=True, passthrough_triggers=['LWin', 'RAlt'])
+
+    def key(vk, scan, flags, down):
+        value = KeyHook(vkCode=vk, scanCode=scan, flags=flags | (0 if down else 0x80), dwExtraInfo=0)
+        return backend.key_proc(0, 0x0100 if down else 0x0101, ctypes.addressof(value))
+
+    def click(flags=0):
+        down, up = MouseHook(flags=flags, dwExtraInfo=0), MouseHook(flags=flags, dwExtraInfo=0)
+        return (backend.mouse_proc(0, 0x0201, ctypes.addressof(down)),
+                backend.mouse_proc(0, 0x0202, ctypes.addressof(up)))
+
+    def sent():
+        drain()
+        out = [(m['key'], m['down']) for m in messages if m.get('type') == 'key']
+        messages.clear()
+        return out
+
+    return backend, key, click, sent
+
+
+def test_windows_ctrl_mask_release_reaches_a_while_physical_rctrl_is_down(tmp_path, monkeypatch):
+    backend, key, click, sent = _ctrl_mask_source(tmp_path, monkeypatch)
+    INJ, EXT = 0x10, 0x01
+    # 1. LWin held, AHK Ctrl mask reaches A; the user presses physical RCtrl meanwhile. The mask's
+    #    release must still reach A, or A keeps LCtrl down.
+    assert key(0x5B, 0x5B, EXT, True) == 0
+    assert key(0x11, 0x1D, INJ, True) == 0
+    assert key(0xA3, 0x1D, EXT, True) == 1
+    assert key(0x11, 0x1D, INJ, False) == 0
+    assert key(0xA3, 0x1D, EXT, False) == 1
+    assert key(0x5B, 0x5B, EXT, False) == 0
+    assert not backend._dual_delivered_ctrl
+    assert sent() == [(224, True), (228, True), (224, False), (228, False)]
+
+    # 2. Same for the mask sent right after the Win release.
+    assert key(0x5B, 0x5B, EXT, True) == 0
+    assert key(0x5B, 0x5B, EXT, False) == 0
+    assert key(0x11, 0x1D, INJ, True) == 0
+    assert key(0xA3, 0x1D, EXT, True) == 1
+    assert key(0x11, 0x1D, INJ, False) == 0
+    assert key(0xA3, 0x1D, EXT, False) == 1
+    assert not backend._dual_delivered_ctrl
+    assert sent() == [(224, True), (228, True), (224, False), (228, False)]
+
+
+def test_windows_mouse_click_closes_ctrl_mask_window(tmp_path, monkeypatch):
+    backend, key, click, sent = _ctrl_mask_source(tmp_path, monkeypatch)
+    INJ, EXT = 0x10, 0x01
+    # 1. A physical click after the Win release closes the mask window: a later Ctrl goes to B only.
+    assert key(0x5B, 0x5B, EXT, True) == 0
+    assert key(0x5B, 0x5B, EXT, False) == 0
+    assert click() == (1, 1)
+    assert key(0x11, 0x1D, INJ, True) == 1
+    assert key(0x11, 0x1D, INJ, False) == 1
+    assert sent() == [(224, True), (224, False)]
+
+    # 2. So does an injected click (a macro's mouse payload).
+    assert key(0x5B, 0x5B, EXT, True) == 0
+    assert key(0x5B, 0x5B, EXT, False) == 0
+    assert click(flags=1) == (1, 1)
+    assert key(0x11, 0x1D, INJ, True) == 1
+    assert key(0x11, 0x1D, INJ, False) == 1
+    assert sent() == [(224, True), (224, False)]
+    assert not backend.forwarded_keys and not backend._dual_delivered_ctrl
+
+    # 3. Without the click, the mask still reaches A.
+    assert key(0x5B, 0x5B, EXT, True) == 0
+    assert key(0x5B, 0x5B, EXT, False) == 0
+    assert key(0x11, 0x1D, INJ, True) == 0
+    assert key(0x11, 0x1D, INJ, False) == 0
+    assert sent() == [(224, True), (224, False)]

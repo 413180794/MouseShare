@@ -219,7 +219,7 @@ class WindowsBackend(BaseBackend):
         self.focus_switches = self.alt_resyncs = 0
         self._altgr_passthrough_ctrl = False
         self._dual_delivered_ctrl = False
-        # Open from a Win/Alt trigger release until the next key event other than a Ctrl mask.
+        # Open from a Win/Alt trigger release until the next click, wheel or key other than a Ctrl mask.
         self._ctrl_mask_window = False
 
     def cursor_hidden(self, hidden):
@@ -496,6 +496,9 @@ class WindowsBackend(BaseBackend):
                 else:
                     return U.CallNextHookEx(None, code, msg, pointer)
                 event = {"type": "button", "button": button, "down": down}
+            if event["type"] != "move":
+                # A click or wheel turn is new input: a later Ctrl is not the trigger's menu mask.
+                self._ctrl_mask_window = False
             if injected:
                 if self.forwarded_injected(event):
                     if self.macro_diagnostics and event["type"] != "move":
@@ -559,32 +562,37 @@ class WindowsBackend(BaseBackend):
         if down:
             if self.forward_injected and self.should_passthrough({"type": "key", "key": 230, "down": True}):
                 if not self._altgr_passthrough_ctrl:
-                    self.input_boundary()
+                    self.input_boundary(CTRL_FAMILY)
                 self._altgr_passthrough_ctrl = True
                 return True
             return False
         if self._altgr_passthrough_ctrl or 230 in self.active_passthrough_keys:
             self._altgr_passthrough_ctrl = False
-            self.mirrored_keys.pop(224, None)
             self.release_trigger_family(CTRL_FAMILY, release={224})
             return True
         return False
 
+    def passthrough_extra_keys(self):
+        return frozenset((224,)) if self._altgr_passthrough_ctrl else frozenset()
+
     def _should_dual_deliver_ctrl(self, key, down):
         """Let AHK's default Ctrl MenuMaskKey (vk11/sc1D) reach local OS while also forwarding."""
-        if key != 224 or (self.keys & CTRL):
+        if key != 224:
             return False
-        if down:
-            if self.active_passthrough_keys & (ALT | META):
-                self._dual_delivered_ctrl = True
-                return True
-            if not self.active_passthrough_keys and self._ctrl_mask_window:
-                self._ctrl_mask_window = False
-                self._dual_delivered_ctrl = True
+        if not down:
+            # The local OS saw the press, so it must see the release, whatever was pressed since.
+            if self._dual_delivered_ctrl:
+                self._dual_delivered_ctrl = False
                 return True
             return False
-        if self._dual_delivered_ctrl:
-            self._dual_delivered_ctrl = False
+        if self.keys & CTRL:
+            return False
+        if self.active_passthrough_keys & (ALT | META):
+            self._dual_delivered_ctrl = True
+            return True
+        if not self.active_passthrough_keys and self._ctrl_mask_window:
+            self._ctrl_mask_window = False
+            self._dual_delivered_ctrl = True
             return True
         return False
 
@@ -622,8 +630,7 @@ class WindowsBackend(BaseBackend):
                         if injected:
                             if key != 224 and data.vkCode not in MENU_MASK_VKS:
                                 self._ctrl_mask_window = False
-                            extra_active = (224,) if self._altgr_passthrough_ctrl else ()
-                            route = self.passthrough_injected(event, extra_active_keys=extra_active) if event else None
+                            route = self.passthrough_injected(event) if event else None
                             if route == "local":
                                 self._log_key("passthrough_injected", msg, data, injected, down, key)
                                 return U.CallNextHookEx(None, code, msg, pointer)
