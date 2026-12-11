@@ -70,6 +70,7 @@ WIN_VK_DIRECT = {
 # Unassigned Win32 virtual keys commonly injected by macro tools (e.g. AutoHotkey
 # #MenuMaskKey / PowerToys) to suppress the Windows Start Menu or Alt menu bar.
 MENU_MASK_VKS = frozenset({0x07, 0xE8, 0xFF})
+VK_PACKET = 0xE7
 
 
 def is_altgr_fake_ctrl(vk: int, scan: int) -> bool:
@@ -90,11 +91,12 @@ def decode_windows_key(vk: int, scan: int, flags: int, map_vk=None) -> int | Non
         return 228 if extended_flag or extended_scan or (scan & 0x100) else 224
     if vk == 0x12:  # VK_MENU
         return 230 if extended_flag or extended_scan or (scan & 0x100) else 226
+    if vk == VK_PACKET:
+        # KEYEVENTF_UNICODE text: scanCode is a UTF-16 code unit, not a key position.
+        return None
     if scan == 0 and vk in WIN_VK_ZERO_SCAN_NAV:
         return WIN_VK_ZERO_SCAN_NAV[vk]
-    low_scan = scan & 0xFF
-    full_scan = (low_scan | (0xE000 if (extended_flag or extended_scan) else 0)) if low_scan else 0
-    key = WIN_SCANS.get(full_scan)
+    key = WIN_SCANS.get(scan | (0xE000 if extended_flag else 0))
     if key is None and map_vk is not None:
         # Some firmware / keyboard layouts omit a scan code.
         # Prefer the physical code, then ask Windows for its VK mapping.

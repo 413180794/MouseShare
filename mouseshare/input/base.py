@@ -13,7 +13,6 @@ META = {227, 231}
 MODIFIER_FAMILIES = (CTRL, SHIFT, ALT, META)
 MODIFIER_FAMILY = {code: frozenset(group) for group in MODIFIER_FAMILIES for code in group}
 MODIFIERS = frozenset(range(224, 232))
-RESTORE_GRACE_SECONDS = 0.5
 
 
 class BaseBackend:
@@ -36,7 +35,18 @@ class BaseBackend:
         self.passthrough_keys = frozenset()
         self.active_passthrough_buttons = set()
         self.active_passthrough_keys = set()
+        # Macro bookkeeping for physically held passthrough modifier triggers (no timers):
+        # suppressed: key -> {"payload_seen": bool}; the macro released a held trigger locally.
         self.passthrough_suppressed_keys = {}
+        # Restores of a held trigger family: key -> (matched release, delivered to A). A following
+        # payload proves the macro meant key+payload, so the key is then mirrored to B first.
+        self.pending_restores = {}
+        # Restores already mirrored to B: key -> delivered to A; the release follows that route.
+        self.mirrored_keys = {}
+        # Trigger keys released physically while their macro still had them released.
+        self.late_restore_keys = set()
+        # Same-family presses after that release, held back until a payload proves intent.
+        self.deferred_downs = []
         self.injected_keys = set()
         self.injected_buttons = set()
         self.inject_lock = threading.RLock()
@@ -51,6 +61,10 @@ class BaseBackend:
 
     def physical(self, event):
         self.last_local = time.monotonic()
+        if event["type"] == "key" and event["down"] and event["key"] not in self.keys:
+            self.input_boundary()
+        elif event["type"] == "button" and event["down"]:
+            self.input_boundary()
         if event["type"] == "key":
             key, down = event["key"], event["down"]
             if self.captured and 224 <= key <= 231 and down and key in self.keys:
@@ -135,6 +149,12 @@ class BaseBackend:
             return True
         return False
 
+    def input_boundary(self):
+        """A new physical press starts fresh user input: late macro modifiers are no longer expected."""
+        self.late_restore_keys.clear()
+        self.deferred_downs.clear()
+        self.pending_restores.clear()
+
     def passthrough(self, event):
         if not self.should_passthrough(event):
             return False
@@ -143,6 +163,8 @@ class BaseBackend:
         if kind == "button":
             button = event["button"]
             if down:
+                if button not in self.active_passthrough_buttons:
+                    self.input_boundary()
                 self.active_passthrough_buttons.add(button)
             else:
                 self.active_passthrough_buttons.discard(button)
@@ -150,61 +172,88 @@ class BaseBackend:
             key = event["key"]
             family = MODIFIER_FAMILY.get(key)
             if down:
+                if key not in self.active_passthrough_keys:
+                    self.input_boundary()
                 self.active_passthrough_keys.add(key)
-                if family:
-                    for code in list(self.passthrough_suppressed_keys):
-                        if code in family and self.passthrough_suppressed_keys[code]["released_at"] is not None:
-                            self.passthrough_suppressed_keys.pop(code, None)
             else:
                 self.active_passthrough_keys.discard(key)
                 if family:
-                    now = time.monotonic()
-                    for code in list(self.passthrough_suppressed_keys):
-                        if code in family:
-                            if self.passthrough_suppressed_keys[code]["payload_seen"]:
-                                self.passthrough_suppressed_keys[code]["released_at"] = now
-                            else:
-                                self.passthrough_suppressed_keys.pop(code, None)
-                    for mod in list(self.forwarded_keys & family):
-                        self.forwarded_injected({"type": "key", "key": mod, "down": False})
+                    self.release_trigger_family(family)
+                    self.mirrored_keys.pop(key, None)
         return True
 
+    def release_trigger_family(self, family, release=None):
+        """The physical trigger is up: settle the macro's outstanding releases of that family."""
+        self.pending_restores.clear()
+        for code in [code for code in self.passthrough_suppressed_keys if code in family]:
+            if self.passthrough_suppressed_keys.pop(code)["payload_seen"]:
+                self.late_restore_keys.add(code)
+        for mod in sorted(self.forwarded_keys & (family if release is None else release)):
+            self.forwarded_injected({"type": "key", "key": mod, "down": False})
+
     def passthrough_injected(self, event, *, extra_active_keys=()):
-        """Pass macro-synthesized release/restore of a physically held passthrough modifier locally."""
+        """Route a macro-synthesized modifier event of a passthrough trigger family.
+
+        Returns "local" (deliver to this computer only), "drop" (deliver nowhere) or None
+        (forward to the peer like any other injected input). Decisions use event order only.
+        """
         if not (self.captured and self.forward_injected) or event["type"] != "key":
-            return False
+            return None
         key, down = event["key"], bool(event["down"])
         family = MODIFIER_FAMILY.get(key)
         if family is None:
-            return False
-        active_set = self.active_passthrough_keys | set(extra_active_keys)
-        family_active = bool(family & active_set)
+            return None
+        family_active = bool(family & (self.active_passthrough_keys | set(extra_active_keys)))
+        suppressed = self.passthrough_suppressed_keys
         if not down:
+            pending = self.pending_restores.pop(key, None)
+            if key in self.deferred_downs:
+                self.deferred_downs.remove(key)  # A late press with no payload: drop the pair.
+                return "drop"
+            if key in self.mirrored_keys:
+                delivered = self.mirrored_keys.pop(key)
+                if key in self.forwarded_keys:
+                    self.forwarded_injected(event)
+                # A still-held trigger stays down locally, like the physical key.
+                return "local" if delivered and key not in self.active_passthrough_keys else "drop"
+            if pending is not None and not pending[1]:
+                suppressed[key] = {"payload_seen": False}
+                return "drop"  # Its press never reached this computer either.
             if family_active and key not in self.forwarded_keys:
-                self.passthrough_suppressed_keys[key] = {"payload_seen": False, "released_at": None}
-                return True
-            return False
-        now = time.monotonic()
-        match_key = key if key in self.passthrough_suppressed_keys else None
-        if match_key is None:
-            match_key = next(
-                (
-                    code for code in family
-                    if code in self.passthrough_suppressed_keys
-                    and self.passthrough_suppressed_keys[code]["payload_seen"]
-                ),
-                None,
-            )
-        if match_key is None:
-            return False
-        entry = self.passthrough_suppressed_keys[match_key]
-        released_at = entry["released_at"]
-        in_grace = released_at is not None and (now - released_at) <= RESTORE_GRACE_SECONDS
-        if not family_active and not in_grace:
-            self.passthrough_suppressed_keys.pop(match_key, None)
-            return False
-        self.passthrough_suppressed_keys.pop(match_key, None)
-        return bool(entry["payload_seen"])
+                suppressed[key] = {"payload_seen": False}
+                return "local"
+            return None
+        if not family_active:
+            if family & self.late_restore_keys:
+                # Restore after the physical release, or a fresh key+payload: wait for a payload.
+                if key not in self.deferred_downs:
+                    self.deferred_downs.append(key)
+                return "drop"
+            return None
+        match = key if key in suppressed else next(
+            (code for code in sorted(family) if code in suppressed and suppressed[code]["payload_seen"]), None)
+        if match is None:
+            return None
+        entry = suppressed.pop(match)
+        if not entry["payload_seen"]:
+            return None  # Pressed again before any payload: an intentional combo for the peer.
+        # Restoring the key the user holds keeps this computer in step with the hardware; a
+        # same-family key the user is not holding (e.g. generic VK_MENU for RAlt) stays off it.
+        local = key in self.active_passthrough_keys or key in extra_active_keys
+        self.pending_restores[key] = (match, local)
+        return "local" if local else "drop"
+
+    def flush_macro_modifiers(self):
+        """A payload follows: macro-held modifiers were part of the combo, so mirror them first."""
+        deferred, self.deferred_downs = self.deferred_downs, []
+        pending, self.pending_restores = self.pending_restores, {}
+        for key in deferred:
+            self.forwarded_injected({"type": "key", "key": key, "down": True})
+        for key, (match, local) in pending.items():
+            self.mirrored_keys[key] = local
+            if match != key:
+                self.passthrough_suppressed_keys.setdefault(match, {"payload_seen": True})
+            self.forwarded_injected({"type": "key", "key": key, "down": True})
 
     def forwarded_injected(self, event):
         if not (self.captured and self.forward_injected):
@@ -213,14 +262,21 @@ class BaseBackend:
             key, down = event["key"], event["down"]
             if 224 <= key <= 231 and down and key in self.forwarded_keys:
                 return True
+            if key not in MODIFIERS:
+                if down and (self.deferred_downs or self.pending_restores):
+                    self.flush_macro_modifiers()
+                for entry in self.passthrough_suppressed_keys.values():
+                    entry["payload_seen"] = True
+            elif not down and key in self.active_passthrough_keys:
+                # The macro released its own press of the held trigger: a restore may follow.
+                self.passthrough_suppressed_keys[key] = {"payload_seen": True}
             if down:
                 self.forwarded_keys.add(key)
             else:
                 self.forwarded_keys.discard(key)
-            if key not in MODIFIERS:
-                for entry in self.passthrough_suppressed_keys.values():
-                    entry["payload_seen"] = True
         elif event["type"] == "button":
+            if event["down"] and (self.deferred_downs or self.pending_restores):
+                self.flush_macro_modifiers()
             if event["down"]:
                 self.forwarded_buttons.add(event["button"])
             else:
@@ -241,6 +297,10 @@ class BaseBackend:
             self.active_passthrough_keys.clear()
             self.active_passthrough_buttons.clear()
             self.passthrough_suppressed_keys.clear()
+            self.pending_restores.clear()
+            self.mirrored_keys.clear()
+            self.late_restore_keys.clear()
+            self.deferred_downs.clear()
 
     def cursor_hidden(self, hidden):
         self.cursor_is_hidden = bool(hidden)

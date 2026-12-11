@@ -1,13 +1,12 @@
 """Windows hooks on a dedicated message-loop thread; SendInput for tagged injection."""
 import ctypes as C
 import threading
-import time
 from ctypes import wintypes as W
 
 from ..elevation import is_elevated as _is_process_elevated, is_pid_elevated
 from ..i18n import tr
 from ..macro_log import macro_log
-from .base import ALT, CTRL, MARKER, META, MODIFIERS, BaseBackend
+from .base import ALT, CTRL, MARKER, META, MODIFIER_FAMILY, MODIFIERS, BaseBackend
 from .keymap import (
     HID_TO_WIN,
     MENU_MASK_VKS,
@@ -178,6 +177,7 @@ MODIFIER_VKS = (
     (231, 0x5C),  # RWin   -> VK_RWIN
 )
 MODIFIER_HID_TO_VK = dict(MODIFIER_VKS)
+CTRL_FAMILY = MODIFIER_FAMILY[224]
 BUTTON_VKS = {1: 0x01, 2: 0x02, 3: 0x04, 4: 0x05, 5: 0x06}
 DIRECT_HID_TO_VK = {hid: vk for vk, hid in WIN_VK_DIRECT.items()}
 ZERO_SCAN_HID_TO_VK = {hid: vk for vk, hid in WIN_VK_ZERO_SCAN_NAV.items()}
@@ -219,7 +219,8 @@ class WindowsBackend(BaseBackend):
         self.focus_switches = self.alt_resyncs = 0
         self._altgr_passthrough_ctrl = False
         self._dual_delivered_ctrl = False
-        self._last_win_alt_passthrough_up = 0.0
+        # Open from a Win/Alt trigger release until the next key event other than a Ctrl mask.
+        self._ctrl_mask_window = False
 
     def cursor_hidden(self, hidden):
         self._cursor_shield.set_enabled(hidden)
@@ -331,7 +332,7 @@ class WindowsBackend(BaseBackend):
         if not enabled:
             self._altgr_passthrough_ctrl = False
             self._dual_delivered_ctrl = False
-            self._last_win_alt_passthrough_up = 0.0
+            self._ctrl_mask_window = False
             self._sync_capture_focus(False)
             self._cursor_shield.set_enabled(False)
         self.raw_absolute.clear()
@@ -469,8 +470,6 @@ class WindowsBackend(BaseBackend):
                 return U.CallNextHookEx(None, code, msg, pointer)
             injected = bool(data.flags & 0x03)
             if injected and not (self.captured and self.forward_injected):
-                if self.macro_diagnostics and msg != 0x0200:
-                    self._log_mouse("ignored_injected", msg, data, injected, None)
                 return U.CallNextHookEx(None, code, msg, pointer)
             x, y = data.pt.x, data.pt.y
             if msg == 0x0200:
@@ -516,6 +515,8 @@ class WindowsBackend(BaseBackend):
         return U.CallNextHookEx(None, code, msg, pointer)
 
     def _log_mouse(self, action, msg, data, injected, event):
+        if not (self.captured and self.forward_injected):
+            return
         macro_log.record(
             "mouse",
             action=action,
@@ -528,54 +529,44 @@ class WindowsBackend(BaseBackend):
         )
 
     def _log_key(self, action, msg, data, injected, down, key):
-        if not self.macro_diagnostics:
+        """Record macro routing while sharing; never the identity of character keys or text."""
+        if not (self.macro_diagnostics and self.captured and self.forward_injected):
             return
-        interesting = (
-            injected
-            or key in self.passthrough_keys
-            or key in self.active_passthrough_keys
-            or is_altgr_fake_ctrl(data.vkCode, data.scanCode)
-            or (self.captured and (key is None or data.vkCode in MENU_MASK_VKS))
-        )
-        if not interesting:
+        fake_ctrl = is_altgr_fake_ctrl(data.vkCode, data.scanCode)
+        mask = data.vkCode in MENU_MASK_VKS
+        trigger = key in self.passthrough_keys or key in self.active_passthrough_keys
+        if not (injected or trigger or fake_ctrl or mask or key is None):
             return
-        macro_log.record(
-            "key",
+        fields = dict(
             action=action,
-            captured=bool(self.captured),
             msg=f"0x{msg:04X}",
-            vk=f"0x{data.vkCode:02X}",
-            scan=f"0x{data.scanCode:X}",
             flags=f"0x{data.flags:02X}",
             injected=bool(injected),
             down=bool(down),
-            key=key,
             active_passthrough=sorted(self.active_passthrough_keys),
             forwarded_mods=sorted(k for k in self.forwarded_keys if k in MODIFIERS),
             phys_mods=sorted(k for k in self.keys if k in MODIFIERS),
         )
+        if key in MODIFIERS or trigger or fake_ctrl or mask:
+            fields.update(vk=f"0x{data.vkCode:02X}", scan=f"0x{data.scanCode:X}", key=key)
+        else:
+            fields["kind"] = "other"  # Character, text (VK_PACKET) or unmapped key: no vk/scan.
+        macro_log.record("key", **fields)
 
     def _handle_altgr_fake_ctrl_passthrough(self, down):
         if not self.captured:
             return False
         if down:
             if self.forward_injected and self.should_passthrough({"type": "key", "key": 230, "down": True}):
+                if not self._altgr_passthrough_ctrl:
+                    self.input_boundary()
                 self._altgr_passthrough_ctrl = True
-                entry = self.passthrough_suppressed_keys.get(224)
-                if entry is not None and entry["released_at"] is not None:
-                    self.passthrough_suppressed_keys.pop(224, None)
                 return True
             return False
         if self._altgr_passthrough_ctrl or 230 in self.active_passthrough_keys:
             self._altgr_passthrough_ctrl = False
-            entry = self.passthrough_suppressed_keys.get(224)
-            if entry is not None:
-                if entry["payload_seen"]:
-                    entry["released_at"] = time.monotonic()
-                else:
-                    self.passthrough_suppressed_keys.pop(224, None)
-            if 224 in self.forwarded_keys:
-                self.forwarded_injected({"type": "key", "key": 224, "down": False})
+            self.mirrored_keys.pop(224, None)
+            self.release_trigger_family(CTRL_FAMILY, release={224})
             return True
         return False
 
@@ -587,8 +578,8 @@ class WindowsBackend(BaseBackend):
             if self.active_passthrough_keys & (ALT | META):
                 self._dual_delivered_ctrl = True
                 return True
-            if (not self.active_passthrough_keys
-                    and (time.monotonic() - self._last_win_alt_passthrough_up) <= 0.15):
+            if not self.active_passthrough_keys and self._ctrl_mask_window:
+                self._ctrl_mask_window = False
                 self._dual_delivered_ctrl = True
                 return True
             return False
@@ -619,6 +610,8 @@ class WindowsBackend(BaseBackend):
                 if data.dwExtraInfo != MARKER:
                     injected = bool(data.flags & 0x12)
                     down = msg in (0x0100, 0x0104)
+                    if not injected:
+                        self._ctrl_mask_window = False
                     if not injected or (self.captured and self.forward_injected):
                         if not injected and is_altgr_fake_ctrl(data.vkCode, data.scanCode):
                             if self._handle_altgr_fake_ctrl_passthrough(down):
@@ -627,10 +620,16 @@ class WindowsBackend(BaseBackend):
                         key = decode_windows_key(data.vkCode, data.scanCode, data.flags, U.MapVirtualKeyW)
                         event = {"type": "key", "key": key, "down": down} if key else None
                         if injected:
+                            if key != 224 and data.vkCode not in MENU_MASK_VKS:
+                                self._ctrl_mask_window = False
                             extra_active = (224,) if self._altgr_passthrough_ctrl else ()
-                            if event and self.passthrough_injected(event, extra_active_keys=extra_active):
+                            route = self.passthrough_injected(event, extra_active_keys=extra_active) if event else None
+                            if route == "local":
                                 self._log_key("passthrough_injected", msg, data, injected, down, key)
                                 return U.CallNextHookEx(None, code, msg, pointer)
+                            if route == "drop":
+                                self._log_key("dropped_injected", msg, data, injected, down, key)
+                                return 1
                             if event and self.forwarded_injected(event):
                                 if self._should_dual_deliver_ctrl(key, down):
                                     self._log_key("dual_delivered_ctrl", msg, data, injected, down, key)
@@ -645,10 +644,8 @@ class WindowsBackend(BaseBackend):
                                 return 1
                         else:
                             if event and self.passthrough(event):
-                                if down and key not in (ALT | META):
-                                    self._last_win_alt_passthrough_up = 0.0
-                                elif not down and key in (ALT | META):
-                                    self._last_win_alt_passthrough_up = time.monotonic()
+                                if not down and key in (ALT | META):
+                                    self._ctrl_mask_window = True
                                 self._log_key("passthrough", msg, data, injected, down, key)
                                 return U.CallNextHookEx(None, code, msg, pointer)
                             if (self.captured and event and event["down"] and (data.flags & 0x20)
@@ -665,9 +662,6 @@ class WindowsBackend(BaseBackend):
                                 self._log_key("swallowed_unmapped", msg, data, injected, down, None)
                                 return 1
                             self._log_key("local_pass", msg, data, injected, down, key)
-                    elif self.macro_diagnostics:
-                        key = decode_windows_key(data.vkCode, data.scanCode, data.flags, U.MapVirtualKeyW)
-                        self._log_key("ignored_injected", msg, data, injected, down, key)
             except Exception:
                 self.captured = False
                 self.emit({"type": "command", "action": "panic"})

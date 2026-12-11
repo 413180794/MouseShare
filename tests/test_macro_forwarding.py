@@ -448,6 +448,15 @@ def test_decode_windows_key_special_modifiers_altgr_and_zero_scan():
     for vk, scan, flags, expected in cases:
         assert decode_windows_key(vk, scan, flags) == expected
 
+    # KEYEVENTF_UNICODE text arrives as VK_PACKET with a UTF-16 unit in scanCode: never a key.
+    for ch in '东中文A1':
+        assert decode_windows_key(0xE7, ord(ch), 0x10) is None
+    # Ordinary keys decode exactly like main: scanCode plus LLKHF_EXTENDED, no byte truncation.
+    assert decode_windows_key(0x41, 0x1E, 0x00) == 4
+    assert decode_windows_key(0x0D, 0x1C, 0x01) == 88
+    assert decode_windows_key(0x41, 0x11E, 0x00) is None
+    assert decode_windows_key(0x41, 0x11E, 0x00, lambda vk, mode: 0x1E) == 4
+
 
 def test_passthrough_injected_suppresses_macro_modifier_release_restore_and_dangling_keys():
     emitted = []
@@ -579,13 +588,14 @@ def test_passthrough_injected_suppresses_macro_modifier_release_restore_and_dang
     assert not backend.forwarded_keys and not backend.passthrough_suppressed_keys
 
     # 3e. Blind post-release restore (Issue #6): user releases physical LWin before macro restores LWin.
+    #     The late press is held back (delivered nowhere) until a payload proves it was meant for B.
     emitted.clear()
     assert backend.passthrough(dict(type='key', key=227, down=True))
-    assert backend.passthrough_injected(dict(type='key', key=227, down=False))
+    assert backend.passthrough_injected(dict(type='key', key=227, down=False)) == 'local'
     assert backend.forwarded_injected(dict(type='key', key=20, down=True))
     assert backend.forwarded_injected(dict(type='key', key=20, down=False))
     assert backend.passthrough(dict(type='key', key=227, down=False))
-    assert backend.passthrough_injected(dict(type='key', key=227, down=True))
+    assert backend.passthrough_injected(dict(type='key', key=227, down=True)) == 'drop'
     assert emitted == [
         dict(type='key', key=20, down=True, _injected=True),
         dict(type='key', key=20, down=False, _injected=True),
@@ -607,6 +617,97 @@ def test_passthrough_injected_suppresses_macro_modifier_release_restore_and_dang
     # 5. Default-off (forward_injected=False) never activates passthrough_injected.
     backend.configure(forward_injected=False, passthrough_triggers=['LWin', 'RAlt'])
     assert not backend.passthrough_injected(dict(type='key', key=227, down=False))
+
+
+def test_macro_modifier_routing_is_decided_by_event_order_without_timers():
+    emitted = []
+    backend = NullBackend(lambda event: emitted.append(event) or True)
+    backend.configure(forward_injected=True, passthrough_triggers=['LWin', 'RAlt'])
+    backend.capture(True)
+
+    def phys(key, down):
+        event = dict(type='key', key=key, down=down)
+        assert backend.passthrough(event) or backend.physical(event)
+
+    def inj(key, down):
+        event = dict(type='key', key=key, down=down)
+        route = backend.passthrough_injected(event)
+        if route:
+            return route
+        assert backend.forwarded_injected(event)
+        return 'peer'
+
+    def sent():
+        out = [(e['key'], e['down']) for e in emitted]
+        emitted.clear()
+        return out
+
+    # Late Win+D after the user let go of LWin: held back, then mirrored before D.
+    phys(227, True)
+    assert inj(227, False) == 'local'
+    assert inj(20, True) == inj(20, False) == 'peer'
+    phys(227, False)
+    assert inj(227, True) == 'drop'
+    assert inj(7, True) == inj(7, False) == 'peer'
+    assert inj(227, False) == 'peer'
+    assert sent() == [(20, True), (20, False), (227, True), (7, True), (7, False), (227, False)]
+
+    # Blind late restore: dropped together with its own release; a new physical press clears it.
+    phys(227, True)
+    assert inj(227, False) == 'local'
+    assert inj(20, True) == 'peer'
+    phys(227, False)
+    assert inj(227, True) == 'drop'
+    assert inj(227, False) == 'drop'
+    assert inj(227, True) == 'drop'
+    phys(21, True)
+    phys(21, False)
+    assert inj(20, False) == 'peer'
+    assert not backend.deferred_downs and not backend.late_restore_keys
+    assert sent() == [(20, True), (21, True), (21, False), (20, False)]
+
+    # Intentional Win+R after the release, then a restore: no lone Win tap left on B.
+    phys(227, True)
+    assert inj(227, False) == 'local'
+    assert inj(227, True) == 'peer'
+    assert inj(21, True) == inj(21, False) == 'peer'
+    assert inj(227, False) == 'peer'
+    assert inj(227, True) == 'local'
+    phys(227, False)
+    assert sent() == [(227, True), (21, True), (21, False), (227, False)]
+
+    # Restore followed by a payload: Win is mirrored to B first; its release stays off A.
+    phys(227, True)
+    assert inj(227, False) == 'local'
+    assert inj(20, True) == inj(20, False) == 'peer'
+    assert inj(227, True) == 'local'
+    assert inj(7, True) == inj(7, False) == 'peer'
+    assert inj(227, False) == 'drop'
+    assert inj(227, True) == 'local'
+    phys(227, False)
+    assert sent() == [(20, True), (20, False), (227, True), (7, True), (7, False), (227, False)]
+
+    # RAlt trigger with LAlt+Tab after the payload, then the RAlt restore.
+    phys(230, True)
+    assert inj(230, False) == 'local'
+    assert inj(20, True) == inj(20, False) == 'peer'
+    assert inj(226, True) == 'drop'
+    assert inj(43, True) == inj(43, False) == 'peer'
+    assert inj(226, False) == 'drop'
+    assert inj(230, True) == 'local'
+    phys(230, False)
+    assert sent() == [(20, True), (20, False), (226, True), (43, True), (43, False), (226, False)]
+    assert not backend.forwarded_keys and not backend.mirrored_keys
+
+    # A late press held back when capture ends is forgotten.
+    phys(227, True)
+    assert inj(227, False) == 'local'
+    assert inj(20, True) == inj(20, False) == 'peer'
+    phys(227, False)
+    assert inj(227, True) == 'drop'
+    backend.capture(False)
+    assert not (backend.deferred_downs or backend.late_restore_keys or backend.pending_restores
+                or backend.mirrored_keys or backend.passthrough_suppressed_keys)
 
 
 def test_macro_diagnostics_log_default_off_ui_toggle_and_rotation(tmp_path):

@@ -541,7 +541,7 @@ class MainWindow(QMainWindow):
         diag_row = QHBoxLayout()
         diag_row.setContentsMargins(0, 0, 0, 0)
         diag_row.setSpacing(10)
-        self.macro_diagnostics = QCheckBox(tr('诊断日志（记录触发键与宏注入键值）'))
+        self.macro_diagnostics = QCheckBox(tr('诊断日志（记录触发键与修饰键时序）'))
         self.macro_diagnostics.setChecked(self.settings.get('macro_diagnostics', False))
         self.macro_diagnostics.setEnabled(sys.platform == 'win32')
         diag_row.addWidget(self.macro_diagnostics)
@@ -553,7 +553,7 @@ class MainWindow(QMainWindow):
         diag_row.addWidget(self.open_macro_log_button)
         diag_row.addStretch()
         body.addLayout(diag_row)
-        body.addWidget(text_label(tr('默认关闭；开启后仅记录触发键与宏注入事件的 vk/scan/flags 到 macro-diagnostics.log，不记录普通打字。'), 'hint', True))
+        body.addWidget(text_label(tr('默认关闭；开启后仅在控制另一台电脑且已转发宏输入时，把触发键、修饰键的 vk/scan/flags、鼠标按键和注入标志写入 macro-diagnostics.log。字符键和宏输入的文字只记为“其他”，不记录键值或内容。'), 'hint', True))
         body.addWidget(text_label(tr('提示：适用于走系统模拟（SendInput／keybd_event）的普通模式宏；若对方目标窗口以管理员运行，对方电脑的 MouseShare 也需右键「以管理员身份运行」。'), 'hint', True))
         if sys.platform != 'win32':
             body.addWidget(text_label(tr('这台 {p0} 不使用 Windows 钩子；此项在 Windows 端设置。', p0=OS_NAMES.get(platform.system(), tr('电脑'))), 'hint', True))

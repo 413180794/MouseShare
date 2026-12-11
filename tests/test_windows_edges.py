@@ -935,7 +935,7 @@ def test_windows_ahk_default_ctrl_mask_generic_vk_intentional_combo_altgr_route_
         assert backend.key_proc(0, 0x0101, ctypes.addressof(vk_menu_up)) == 0
         assert backend.key_proc(0, 0x0100, ctypes.addressof(q_inj_down)) == 1
         assert backend.key_proc(0, 0x0101, ctypes.addressof(q_inj_up)) == 1
-        assert backend.key_proc(0, 0x0104, ctypes.addressof(vk_menu_down)) == 0
+        assert backend.key_proc(0, 0x0104, ctypes.addressof(vk_menu_down)) == 1  # LAlt never held on A
         assert backend.key_proc(0, 0x0101, ctypes.addressof(ralt_up)) == 0
         drain()
         assert messages == [
@@ -989,7 +989,7 @@ def test_windows_ahk_default_ctrl_mask_generic_vk_intentional_combo_altgr_route_
         ]
         assert not backend.keys
 
-        # 7. Diagnostic log captured trigger & injected vk/scan/flags without logging ordinary physical typing!
+        # 7. Diagnostic log keeps trigger/modifier vk/scan/flags; character keys are anonymous, typing absent.
         normal_a_down = KeyHook(vkCode=0x41, scanCode=0x1E, flags=0x00, dwExtraInfo=0)
         normal_a_up = KeyHook(vkCode=0x41, scanCode=0x1E, flags=0x80, dwExtraInfo=0)
         assert backend.key_proc(0, 0x0100, ctypes.addressof(normal_a_down)) == 1
@@ -1000,11 +1000,171 @@ def test_windows_ahk_default_ctrl_mask_generic_vk_intentional_combo_altgr_route_
         rows = [json.loads(line) for line in log_file.read_text(encoding='utf-8').splitlines()]
         assert any(r.get('vk') == '0x5B' and r.get('action') == 'passthrough' for r in rows)
         assert any(r.get('vk') == '0x11' and r.get('action') == 'dual_delivered_ctrl' for r in rows)
-        assert any(r.get('vk') == '0x51' and r.get('action') == 'forwarded_injected' for r in rows)
-        assert not any(r.get('vk') == '0x41' for r in rows)
+        assert any(r.get('action') == 'forwarded_injected' and r.get('kind') == 'other'
+                   and 'vk' not in r and 'scan' not in r for r in rows)
+        assert not any(r.get('vk') in ('0x51', '0x41') for r in rows)
     finally:
         macro_log.configure(False)
 
 
+def test_windows_macro_modifiers_follow_event_order_not_timers(tmp_path, monkeypatch):
+    import json
+    import time
 
+    from mouseshare.input.windows import KeyHook, U
+    from mouseshare.macro_log import macro_log
 
+    engine, backend, hook, raw, drain, cursor, messages = source(tmp_path, monkeypatch)
+    monkeypatch.setattr(U, 'CallNextHookEx', lambda *args: 0)
+    monkeypatch.setattr(U, 'MapVirtualKeyW', lambda vk, mode: {
+        0x51: 0x10, 0x52: 0x13, 0x44: 0x20, 0x09: 0x0F, 0x50: 0x19}.get(vk, 0))
+    monkeypatch.setattr(U, 'GetAsyncKeyState', lambda vk: 0)
+    clock = [1000.0]
+    monkeypatch.setattr(time, 'monotonic', lambda: clock[0])
+
+    hook(*cursor)
+    raw(8, 0)
+    drain()
+    engine.receive(dict(type='entered'))
+    assert engine.state == 'sending' and backend.captured
+    messages.clear()
+    backend.configure(forward_injected=True, passthrough_triggers=['LWin', 'RAlt'])
+    INJ, EXT = 0x10, 0x01
+
+    def key(vk, scan, flags, down, after=0.0):
+        clock[0] += after
+        value = KeyHook(vkCode=vk, scanCode=scan, flags=flags | (0 if down else 0x80), dwExtraInfo=0)
+        return backend.key_proc(0, 0x0100 if down else 0x0101, ctypes.addressof(value))
+
+    def sent():
+        drain()
+        out = [(m['key'], m['down']) for m in messages if m.get('type') == 'key']
+        messages.clear()
+        return out
+
+    def lwin(flags, down, after=0.0):
+        return key(0x5B, 0x5B, flags | EXT, down, after)
+
+    def tap(vk, scan, flags=INJ):
+        return key(vk, scan, flags, True), key(vk, scan, flags, False)
+
+    # 1. Long macro: releases LWin, types Q, the user lets go, then the macro sends Win+D.
+    #    Whatever the gap (0.01 s ... 5 s), B gets Win+D and A is left with nothing held.
+    for gap in (0.01, 0.2, 0.8, 5.0):
+        assert lwin(0, True) == 0
+        assert lwin(INJ, False) == 0
+        assert tap(0x51, 0x10) == (1, 1)
+        assert lwin(0, False, after=0.05) == 0
+        assert lwin(INJ, True, after=gap) == 1
+        assert tap(0x44, 0x20) == (1, 1)
+        assert lwin(INJ, False) == 1
+        assert sent() == [(20, True), (20, False), (227, True), (7, True), (7, False), (227, False)]
+        assert not backend.forwarded_keys
+
+    # 2. Blind restore after the physical release goes nowhere (any delay); the next physical
+    #    press ends the wait, so a later payload never inherits Win.
+    for gap in (0.01, 0.2, 5.0):
+        assert lwin(0, True) == 0
+        assert lwin(INJ, False) == 0
+        assert tap(0x51, 0x10) == (1, 1)
+        assert lwin(0, False, after=0.05) == 0
+        assert lwin(INJ, True, after=gap) == 1
+        assert tap(0x52, 0x13, 0) == (1, 1)
+        assert tap(0x51, 0x10) == (1, 1)
+        assert sent() == [(20, True), (20, False), (21, True), (21, False), (20, True), (20, False)]
+        assert not backend.forwarded_keys and not backend.deferred_downs
+
+    # 3. Release, intentional Win+R, then restore: no trailing lone Win tap on B.
+    assert lwin(0, True) == 0
+    assert lwin(INJ, False) == 0
+    assert lwin(INJ, True) == 1
+    assert tap(0x52, 0x13) == (1, 1)
+    assert lwin(INJ, False) == 1
+    assert lwin(INJ, True) == 0
+    assert lwin(0, False) == 0
+    assert sent() == [(227, True), (21, True), (21, False), (227, False)]
+
+    # 4. Release, payload, Win+D, restore while held: B gets Q then Win+D; A keeps only the held key.
+    assert lwin(0, True) == 0
+    assert lwin(INJ, False) == 0
+    assert tap(0x51, 0x10) == (1, 1)
+    assert lwin(INJ, True) == 0
+    assert tap(0x44, 0x20) == (1, 1)
+    assert lwin(INJ, False) == 1
+    assert lwin(INJ, True) == 0
+    assert lwin(0, False) == 0
+    assert sent() == [(20, True), (20, False), (227, True), (7, True), (7, False), (227, False)]
+    assert not backend.forwarded_keys and not backend.mirrored_keys
+
+    # 5. RAlt trigger: release, payload, LAlt+Tab, restore -> exact LAlt+Tab on B; LAlt never on A.
+    assert key(0xA5, 0x38, EXT | 0x20, True) == 0
+    assert key(0xA5, 0x38, INJ | EXT, False) == 0
+    assert tap(0x51, 0x10) == (1, 1)
+    assert key(0xA4, 0x38, INJ, True) == 1
+    assert tap(0x09, 0x0F, INJ | 0x20) == (1, 1)
+    assert key(0xA4, 0x38, INJ, False) == 1
+    assert key(0xA5, 0x38, INJ | EXT, True) == 0
+    assert key(0xA5, 0x38, EXT, False) == 0
+    assert sent() == [(20, True), (20, False), (226, True), (43, True), (43, False), (226, False)]
+
+    # 5b. G-Mouse style generic keybd_event (scanCode 0): RAlt held, VK_MENU/VK_CONTROL/VK_SHIFT
+    #     released, payload, VK_MENU restored -> B gets only Q; nothing stays held on either side.
+    assert key(0xA5, 0x38, EXT | 0x20, True) == 0
+    assert key(0x12, 0, INJ, False) == 0
+    assert key(0x11, 0, INJ, False) == 1
+    assert key(0x10, 0, INJ, False) == 1
+    assert tap(0x51, 0x10) == (1, 1)
+    assert key(0x12, 0, INJ, True) == 1
+    assert key(0xA5, 0x38, EXT, False) == 0
+    assert sent() == [(224, False), (225, False), (20, True), (20, False)]
+    assert not backend.forwarded_keys and not backend.pending_restores
+
+    # 6. AHK's Ctrl mask right after the Win release reaches A as well, regardless of delay;
+    #    any other key in between closes that window and Ctrl goes to B only.
+    assert lwin(0, True) == 0
+    assert lwin(0, False) == 0
+    assert key(0x11, 0x1D, INJ, True, after=5.0) == 0
+    assert key(0x11, 0x1D, INJ, False) == 0
+    assert lwin(0, True) == 0
+    assert lwin(0, False) == 0
+    assert tap(0x52, 0x13, 0) == (1, 1)
+    assert tap(0x11, 0x1D) == (1, 1)
+    assert sent() == [(224, True), (224, False), (21, True), (21, False), (224, True), (224, False)]
+
+    # 7. KEYEVENTF_UNICODE text (VK_PACKET, scanCode = UTF-16 unit) never becomes a key on B.
+    for ch in '东中文A1':
+        assert tap(0xE7, ord(ch)) == (1, 1)
+    assert sent() == []
+
+    # 8. Diagnostics: only while sharing with forwarding on; trigger/modifiers keep vk/scan,
+    #    character keys and text are anonymous; nothing is recorded once back on this computer.
+    try:
+        engine.settings.set(forward_injected=True, passthrough_triggers=['LWin', 'RAlt'], macro_diagnostics=True)
+        engine.sync_backend_settings()
+        assert lwin(0, True) == 0
+        assert lwin(INJ, False) == 0
+        assert tap(0x51, 0x10) == (1, 1)
+        assert tap(0xE7, ord('密')) == (1, 1)
+        assert lwin(INJ, True) == 0
+        assert lwin(0, False) == 0
+        assert tap(0x41, 0x1E, 0) == (1, 1)
+        engine.release(True)
+        assert not backend.captured
+        assert tap(0xE7, ord('p')) == (0, 0)
+        assert tap(0x50, 0x19) == (0, 0)
+        macro_log.flush()
+        rows = [json.loads(line) for line in (tmp_path / 'macro-diagnostics.log').read_text(
+            encoding='utf-8').splitlines()]
+        keys = [r for r in rows if r.get('event') == 'key']
+        assert any(r.get('vk') == '0x5B' and r.get('injected') for r in keys)
+        assert [r for r in keys if r.get('kind') == 'other']
+        for r in keys:
+            if r.get('kind') == 'other':
+                assert 'vk' not in r and 'scan' not in r and 'key' not in r
+            else:
+                assert r['key'] in range(224, 232) or r['key'] in backend.passthrough_keys
+        assert len(keys) == 8  # LWin x4, Q x2, VK_PACKET x2; physical A and post-release input absent
+        text = json.dumps(rows, ensure_ascii=False)
+        assert '0x5BC6' not in text and '密' not in text and '0x51' not in text and '0x41' not in text
+    finally:
+        macro_log.configure(False)
