@@ -509,20 +509,164 @@ def test_passthrough_injected_suppresses_macro_modifier_release_restore_and_dang
         dict(type='key', key=227, down=False, _injected=True),
     ]
 
-    # 4. Dangling injected modifier press on B is auto-released when physical trigger key is released.
+    # 3b. Regression guard (Issue #3): macro releases LWin first, then intentionally presses Win+R ->
+    #     because no payload was forwarded yet, the injected LWin down is forwarded (B gets full Win+R).
+    emitted.clear()
+    assert backend.passthrough(dict(type='key', key=227, down=True))
+    assert backend.passthrough_injected(dict(type='key', key=227, down=False))
+    assert not backend.passthrough_injected(dict(type='key', key=227, down=True))
+    assert backend.forwarded_injected(dict(type='key', key=227, down=True))
+    assert backend.forwarded_injected(dict(type='key', key=21, down=True))
+    assert backend.forwarded_injected(dict(type='key', key=21, down=False))
+    assert not backend.passthrough_injected(dict(type='key', key=227, down=False))
+    assert backend.forwarded_injected(dict(type='key', key=227, down=False))
+    assert backend.passthrough(dict(type='key', key=227, down=False))
+    assert emitted == [
+        dict(type='key', key=227, down=True, _injected=True),
+        dict(type='key', key=21, down=True, _injected=True),
+        dict(type='key', key=21, down=False, _injected=True),
+        dict(type='key', key=227, down=False, _injected=True),
+    ]
+    assert not backend.forwarded_keys and not backend.passthrough_suppressed_keys
+
+    # 3c. Generic VK_MENU / VK_SHIFT release-restore with right-side triggers (Issue #2):
+    #     RAlt (230) held, macro releases/restores generic LAlt (226) around Q -> zero stuck LAlt on B!
     emitted.clear()
     assert backend.passthrough(dict(type='key', key=230, down=True))
-    assert backend.forwarded_injected(dict(type='key', key=230, down=True))
+    assert backend.passthrough_injected(dict(type='key', key=226, down=False))
+    assert backend.forwarded_injected(dict(type='key', key=20, down=True))
+    assert backend.forwarded_injected(dict(type='key', key=20, down=False))
+    assert backend.passthrough_injected(dict(type='key', key=226, down=True))
     assert backend.passthrough(dict(type='key', key=230, down=False))
     assert emitted == [
-        dict(type='key', key=230, down=True, _injected=True),
-        dict(type='key', key=230, down=False, _injected=True),
+        dict(type='key', key=20, down=True, _injected=True),
+        dict(type='key', key=20, down=False, _injected=True),
+    ]
+    assert not backend.forwarded_keys
+
+    # Same for RShift (229) held + generic LShift (225) release-restore around mouse click payload.
+    emitted.clear()
+    assert backend.passthrough(dict(type='key', key=229, down=True))
+    assert backend.passthrough_injected(dict(type='key', key=225, down=False))
+    assert backend.forwarded_injected(dict(type='button', button=1, down=True))
+    assert backend.forwarded_injected(dict(type='button', button=1, down=False))
+    assert backend.passthrough_injected(dict(type='key', key=225, down=True))
+    assert backend.passthrough(dict(type='key', key=229, down=False))
+    assert emitted == [
+        dict(type='button', button=1, down=True, _injected=True),
+        dict(type='button', button=1, down=False, _injected=True),
+    ]
+    assert not backend.forwarded_keys
+
+    # 3d. RAlt trigger -> macro releases RAlt, sends LAlt+Q, restores RAlt -> B gets exact LAlt+Q!
+    emitted.clear()
+    assert backend.passthrough(dict(type='key', key=230, down=True))
+    assert backend.passthrough_injected(dict(type='key', key=230, down=False))
+    assert not backend.passthrough_injected(dict(type='key', key=226, down=True))
+    assert backend.forwarded_injected(dict(type='key', key=226, down=True))
+    assert backend.forwarded_injected(dict(type='key', key=20, down=True))
+    assert backend.forwarded_injected(dict(type='key', key=20, down=False))
+    assert not backend.passthrough_injected(dict(type='key', key=226, down=False))
+    assert backend.forwarded_injected(dict(type='key', key=226, down=False))
+    assert backend.passthrough_injected(dict(type='key', key=230, down=True))
+    assert backend.passthrough(dict(type='key', key=230, down=False))
+    assert emitted == [
+        dict(type='key', key=226, down=True, _injected=True),
+        dict(type='key', key=20, down=True, _injected=True),
+        dict(type='key', key=20, down=False, _injected=True),
+        dict(type='key', key=226, down=False, _injected=True),
+    ]
+    assert not backend.forwarded_keys and not backend.passthrough_suppressed_keys
+
+    # 3e. Blind post-release restore (Issue #6): user releases physical LWin before macro restores LWin.
+    emitted.clear()
+    assert backend.passthrough(dict(type='key', key=227, down=True))
+    assert backend.passthrough_injected(dict(type='key', key=227, down=False))
+    assert backend.forwarded_injected(dict(type='key', key=20, down=True))
+    assert backend.forwarded_injected(dict(type='key', key=20, down=False))
+    assert backend.passthrough(dict(type='key', key=227, down=False))
+    assert backend.passthrough_injected(dict(type='key', key=227, down=True))
+    assert emitted == [
+        dict(type='key', key=20, down=True, _injected=True),
+        dict(type='key', key=20, down=False, _injected=True),
+    ]
+    assert not backend.forwarded_keys and not backend.passthrough_suppressed_keys
+
+    # 4. Dangling injected modifier press (same family, e.g. LAlt while RAlt held) is auto-released
+    #    when the physical trigger key is released.
+    emitted.clear()
+    assert backend.passthrough(dict(type='key', key=230, down=True))
+    assert backend.forwarded_injected(dict(type='key', key=226, down=True))
+    assert backend.passthrough(dict(type='key', key=230, down=False))
+    assert emitted == [
+        dict(type='key', key=226, down=True, _injected=True),
+        dict(type='key', key=226, down=False, _injected=True),
     ]
     assert not backend.forwarded_keys
 
     # 5. Default-off (forward_injected=False) never activates passthrough_injected.
     backend.configure(forward_injected=False, passthrough_triggers=['LWin', 'RAlt'])
     assert not backend.passthrough_injected(dict(type='key', key=227, down=False))
+
+
+def test_macro_diagnostics_log_default_off_ui_toggle_and_rotation(tmp_path):
+    import json
+    from mouseshare.macro_log import MacroDiagLog, macro_log
+
+    # Dedicated logger instance: disabled by default, writes nothing.
+    log = MacroDiagLog(capacity=16, file_limit=300)
+    log.record('key', vk='0x5B', scan='0x5B', flags='0x01')
+    log.flush()
+    assert not (tmp_path / 'macro-diagnostics.log').exists()
+
+    # Enabling writes JSONL records with vk/scan/flags and rotates on file_limit.
+    log.configure(True, tmp_path, forward_injected=True, passthrough_triggers=['LWin', 'RAlt'])
+    for i in range(6):
+        log.record('key', action='passthrough', vk='0x5B', scan='0x5B', flags='0x01', seq=i)
+    log.flush()
+    log_path = tmp_path / 'macro-diagnostics.log'
+    assert log_path.exists()
+    lines = [json.loads(line) for line in log_path.read_text(encoding='utf-8').splitlines()]
+    assert lines[0]['event'] == 'diag_start'
+    assert lines[0]['passthrough_triggers'] == ['LWin', 'RAlt']
+    assert any(row.get('vk') == '0x5B' and row.get('scan') == '0x5B' and row.get('flags') == '0x01' for row in lines)
+
+    # Trigger rotation when exceeding file_limit.
+    for i in range(6):
+        log.record('key', action='forwarded_injected', vk='0x51', scan='0x10', flags='0x10', seq=i)
+    log.flush()
+    assert (tmp_path / 'macro-diagnostics.previous.log').exists()
+    log.configure(False)
+    assert log.enabled is False
+
+    # Settings & UI persistence: default off, toggle on/off syncs backend & singleton macro_log.
+    app = QApplication.instance() or QApplication([])
+    apply_theme(app)
+    ui_dir = tmp_path / 'ui'
+    settings = Settings(ui_dir)
+    assert settings.get('macro_diagnostics') is False
+    window = MainWindow(settings, Identity(ui_dir), demo=True)
+    try:
+        assert window.macro_diagnostics.isChecked() is False
+        assert window.backend.macro_diagnostics is False
+        window.macro_diagnostics.setChecked(True)
+        window.save_settings()
+        assert Settings(ui_dir).get('macro_diagnostics') is True
+        assert window.backend.macro_diagnostics is True
+        assert macro_log.enabled is True
+        macro_log.flush()
+        assert (ui_dir / 'macro-diagnostics.log').exists()
+
+        window.macro_diagnostics.setChecked(False)
+        window.save_settings()
+        assert Settings(ui_dir).get('macro_diagnostics') is False
+        assert window.backend.macro_diagnostics is False
+        assert macro_log.enabled is False
+    finally:
+        macro_log.configure(False)
+        window.shutdown()
+        window.close()
+        app.processEvents()
 
 
 def test_trigger_picker_bottom_row_and_shift_special_keys_persist_exact_hid_codes(tmp_path):

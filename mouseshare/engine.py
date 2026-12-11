@@ -114,9 +114,20 @@ class Engine:
 
     def sync_backend_settings(self):
         if self.backend:
+            forward = bool(self.settings.get('forward_injected', False))
+            triggers = self.settings.get('passthrough_triggers', [])
+            diag = bool(self.settings.get('macro_diagnostics', False))
             self.backend.configure(
-                forward_injected=bool(self.settings.get('forward_injected', False)),
-                passthrough_triggers=self.settings.get('passthrough_triggers', []),
+                forward_injected=forward,
+                passthrough_triggers=triggers,
+                macro_diagnostics=diag,
+            )
+            from .macro_log import macro_log
+            macro_log.configure(
+                diag,
+                self.settings.directory,
+                forward_injected=forward,
+                passthrough_triggers=triggers,
             )
 
     def start(self):

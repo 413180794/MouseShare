@@ -7,8 +7,13 @@ from .keymap import parse_passthrough_triggers
 
 MARKER = 0x4D534852
 CTRL = {224, 228}
+SHIFT = {225, 229}
 ALT = {226, 230}
+META = {227, 231}
+MODIFIER_FAMILIES = (CTRL, SHIFT, ALT, META)
+MODIFIER_FAMILY = {code: frozenset(group) for group in MODIFIER_FAMILIES for code in group}
 MODIFIERS = frozenset(range(224, 232))
+RESTORE_GRACE_SECONDS = 0.5
 
 
 class BaseBackend:
@@ -26,11 +31,12 @@ class BaseBackend:
         self.forwarded_keys = set()
         self.forwarded_buttons = set()
         self.forward_injected = False
+        self.macro_diagnostics = False
         self.passthrough_buttons = frozenset()
         self.passthrough_keys = frozenset()
         self.active_passthrough_buttons = set()
         self.active_passthrough_keys = set()
-        self.passthrough_suppressed_keys = set()
+        self.passthrough_suppressed_keys = {}
         self.injected_keys = set()
         self.injected_buttons = set()
         self.inject_lock = threading.RLock()
@@ -85,9 +91,10 @@ class BaseBackend:
             self.capture(False)
         return captured and accepted is not False
 
-    def configure(self, *, forward_injected=False, passthrough_triggers=()):
+    def configure(self, *, forward_injected=False, passthrough_triggers=(), macro_diagnostics=False):
         buttons, keys, _, _ = parse_passthrough_triggers(passthrough_triggers)
         self.forward_injected = bool(forward_injected)
+        self.macro_diagnostics = bool(macro_diagnostics)
         self.passthrough_buttons = buttons
         self.passthrough_keys = keys
 
@@ -141,13 +148,25 @@ class BaseBackend:
                 self.active_passthrough_buttons.discard(button)
         elif kind == "key":
             key = event["key"]
+            family = MODIFIER_FAMILY.get(key)
             if down:
                 self.active_passthrough_keys.add(key)
+                if family:
+                    for code in list(self.passthrough_suppressed_keys):
+                        if code in family and self.passthrough_suppressed_keys[code]["released_at"] is not None:
+                            self.passthrough_suppressed_keys.pop(code, None)
             else:
                 self.active_passthrough_keys.discard(key)
-                self.passthrough_suppressed_keys.discard(key)
-                if key in MODIFIERS and key in self.forwarded_keys:
-                    self.forwarded_injected({"type": "key", "key": key, "down": False})
+                if family:
+                    now = time.monotonic()
+                    for code in list(self.passthrough_suppressed_keys):
+                        if code in family:
+                            if self.passthrough_suppressed_keys[code]["payload_seen"]:
+                                self.passthrough_suppressed_keys[code]["released_at"] = now
+                            else:
+                                self.passthrough_suppressed_keys.pop(code, None)
+                    for mod in list(self.forwarded_keys & family):
+                        self.forwarded_injected({"type": "key", "key": mod, "down": False})
         return True
 
     def passthrough_injected(self, event, *, extra_active_keys=()):
@@ -155,17 +174,37 @@ class BaseBackend:
         if not (self.captured and self.forward_injected) or event["type"] != "key":
             return False
         key, down = event["key"], bool(event["down"])
-        if key not in MODIFIERS:
+        family = MODIFIER_FAMILY.get(key)
+        if family is None:
             return False
-        if key not in self.active_passthrough_keys and key not in extra_active_keys:
+        active_set = self.active_passthrough_keys | set(extra_active_keys)
+        family_active = bool(family & active_set)
+        if not down:
+            if family_active and key not in self.forwarded_keys:
+                self.passthrough_suppressed_keys[key] = {"payload_seen": False, "released_at": None}
+                return True
             return False
-        if not down and key not in self.forwarded_keys:
-            self.passthrough_suppressed_keys.add(key)
-            return True
-        if down and key in self.passthrough_suppressed_keys:
-            self.passthrough_suppressed_keys.discard(key)
-            return True
-        return False
+        now = time.monotonic()
+        match_key = key if key in self.passthrough_suppressed_keys else None
+        if match_key is None:
+            match_key = next(
+                (
+                    code for code in family
+                    if code in self.passthrough_suppressed_keys
+                    and self.passthrough_suppressed_keys[code]["payload_seen"]
+                ),
+                None,
+            )
+        if match_key is None:
+            return False
+        entry = self.passthrough_suppressed_keys[match_key]
+        released_at = entry["released_at"]
+        in_grace = released_at is not None and (now - released_at) <= RESTORE_GRACE_SECONDS
+        if not family_active and not in_grace:
+            self.passthrough_suppressed_keys.pop(match_key, None)
+            return False
+        self.passthrough_suppressed_keys.pop(match_key, None)
+        return bool(entry["payload_seen"])
 
     def forwarded_injected(self, event):
         if not (self.captured and self.forward_injected):
@@ -178,11 +217,16 @@ class BaseBackend:
                 self.forwarded_keys.add(key)
             else:
                 self.forwarded_keys.discard(key)
+            if key not in MODIFIERS:
+                for entry in self.passthrough_suppressed_keys.values():
+                    entry["payload_seen"] = True
         elif event["type"] == "button":
             if event["down"]:
                 self.forwarded_buttons.add(event["button"])
             else:
                 self.forwarded_buttons.discard(event["button"])
+            for entry in self.passthrough_suppressed_keys.values():
+                entry["payload_seen"] = True
         accepted = self.emit({**event, "_injected": True})
         if accepted is False:
             self.capture(False)

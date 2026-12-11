@@ -24,6 +24,7 @@ from PySide6.QtWidgets import (
 )
 
 from .pointer_trace import trace
+from .macro_log import macro_log
 from . import __version__
 from .branding import app_icon, line_icon, tray_icon
 from .clipboard import ClipboardSync
@@ -536,6 +537,23 @@ class MainWindow(QMainWindow):
         self.forward_injected.toggled.connect(
             lambda checked: self.trigger_picker.set_controls_enabled(sys.platform == 'win32' and checked))
         body.addWidget(self.trigger_picker)
+        body.addSpacing(4)
+        diag_row = QHBoxLayout()
+        diag_row.setContentsMargins(0, 0, 0, 0)
+        diag_row.setSpacing(10)
+        self.macro_diagnostics = QCheckBox(tr('诊断日志（记录触发键与宏注入键值）'))
+        self.macro_diagnostics.setChecked(self.settings.get('macro_diagnostics', False))
+        self.macro_diagnostics.setEnabled(sys.platform == 'win32')
+        diag_row.addWidget(self.macro_diagnostics)
+        self.open_macro_log_button = QPushButton(tr('打开日志文件夹'))
+        self.open_macro_log_button.setObjectName('link')
+        self.open_macro_log_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.open_macro_log_button.clicked.connect(
+            lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(str(self.settings.directory))))
+        diag_row.addWidget(self.open_macro_log_button)
+        diag_row.addStretch()
+        body.addLayout(diag_row)
+        body.addWidget(text_label(tr('默认关闭；开启后仅记录触发键与宏注入事件的 vk/scan/flags 到 macro-diagnostics.log，不记录普通打字。'), 'hint', True))
         body.addWidget(text_label(tr('提示：适用于走系统模拟（SendInput／keybd_event）的普通模式宏；若对方目标窗口以管理员运行，对方电脑的 MouseShare 也需右键「以管理员身份运行」。'), 'hint', True))
         if sys.platform != 'win32':
             body.addWidget(text_label(tr('这台 {p0} 不使用 Windows 钩子；此项在 Windows 端设置。', p0=OS_NAMES.get(platform.system(), tr('电脑'))), 'hint', True))
@@ -644,6 +662,7 @@ class MainWindow(QMainWindow):
                     game_processes=[s.strip() for s in self.games.text().split(";") if s.strip()],
                     forward_injected=self.forward_injected.isChecked(),
                     passthrough_triggers=split_trigger_text(self.passthrough_triggers.text()),
+                    macro_diagnostics=self.macro_diagnostics.isChecked(),
                     run_as_admin=self.run_as_admin.isChecked(),
                     auto_check_updates=self.auto_check_updates.isChecked(),
                     startup=self.startup.isChecked(), swap_ctrl_meta=self.swap.isChecked(),
@@ -655,6 +674,7 @@ class MainWindow(QMainWindow):
         for signal in (self.device_name.textChanged, self.side.currentIndexChanged,
                        self.speed.valueChanged, self.fullscreen.toggled, self.games.textChanged,
                        self.forward_injected.toggled, self.passthrough_triggers.textChanged,
+                       self.macro_diagnostics.toggled,
                        self.run_as_admin.toggled, self.auto_check_updates.toggled,
                        self.startup.toggled, self.swap.toggled, self.pointer_highlight.toggled, self.pointer_color.currentIndexChanged):
             signal.connect(self.settings_changed)
@@ -905,6 +925,7 @@ class MainWindow(QMainWindow):
 
     def save_diagnostics(self):
         trace.flush()
+        macro_log.flush()
         # Opt-in local health snapshot, without keys, pointer paths or peer IDs.
         if self.demo or not (getattr(self, 'diagnostics_requested', False) or self.settings.get("diagnostics", False)):
             return
@@ -1222,6 +1243,7 @@ class MainWindow(QMainWindow):
             self.discovery.stop()
             self.network.stop()
         trace.flush()
+        macro_log.flush()
         self.tray.hide()
 
 
