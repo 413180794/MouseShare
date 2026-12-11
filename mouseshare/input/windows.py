@@ -584,9 +584,11 @@ class WindowsBackend(BaseBackend):
         if key != 224 or (self.keys & CTRL):
             return False
         if down:
-            if (self.active_passthrough_keys & (ALT | META)) or (
-                time.monotonic() - self._last_win_alt_passthrough_up <= 0.15
-            ):
+            if self.active_passthrough_keys & (ALT | META):
+                self._dual_delivered_ctrl = True
+                return True
+            if (not self.active_passthrough_keys
+                    and (time.monotonic() - self._last_win_alt_passthrough_up) <= 0.15):
                 self._dual_delivered_ctrl = True
                 return True
             return False
@@ -643,7 +645,9 @@ class WindowsBackend(BaseBackend):
                                 return 1
                         else:
                             if event and self.passthrough(event):
-                                if not down and key in (ALT | META):
+                                if down and key not in (ALT | META):
+                                    self._last_win_alt_passthrough_up = 0.0
+                                elif not down and key in (ALT | META):
                                     self._last_win_alt_passthrough_up = time.monotonic()
                                 self._log_key("passthrough", msg, data, injected, down, key)
                                 return U.CallNextHookEx(None, code, msg, pointer)
