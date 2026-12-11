@@ -1,5 +1,5 @@
 #define AppName "MouseShare"
-#define AppVersion "0.7.10"
+#define AppVersion "0.7.11"
 #define SourceDir "..\dist\MouseShare"
 
 [Setup]
