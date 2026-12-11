@@ -39,6 +39,10 @@ HID_TO_MAC = {hid: code for code, hid in MAC_CODES.items()}
 # Unambiguous Win32 virtual keys (never shared with dedicated navigation keys).
 WIN_VK_DIRECT = {
     0x13: 72,   # VK_PAUSE
+    0x2C: 70,   # VK_SNAPSHOT (PrintScreen)
+    0x5B: 227,  # VK_LWIN
+    0x5C: 231,  # VK_RWIN
+    0x5D: 101,  # VK_APPS (Menu)
     0x60: 98,   # VK_NUMPAD0
     0x61: 89,   # VK_NUMPAD1
     0x62: 90,   # VK_NUMPAD2
@@ -55,7 +59,49 @@ WIN_VK_DIRECT = {
     0x6E: 99,   # VK_DECIMAL
     0x6F: 84,   # VK_DIVIDE
     0x90: 83,   # VK_NUMLOCK
+    0xA0: 225,  # VK_LSHIFT
+    0xA1: 229,  # VK_RSHIFT
+    0xA2: 224,  # VK_LCONTROL
+    0xA3: 228,  # VK_RCONTROL
+    0xA4: 226,  # VK_LMENU
+    0xA5: 230,  # VK_RMENU
 }
+
+# Unassigned Win32 virtual keys commonly injected by macro tools (e.g. AutoHotkey
+# #MenuMaskKey / PowerToys) to suppress the Windows Start Menu or Alt menu bar.
+MENU_MASK_VKS = frozenset({0x07, 0xE8, 0xFF})
+
+
+def is_altgr_fake_ctrl(vk: int, scan: int) -> bool:
+    """Return True for Windows' synthetic LCtrl prefix (scanCode 0x21D) paired with AltGr."""
+    return vk == 0xA2 and (scan & 0x2FF) == 0x21D
+
+
+def decode_windows_key(vk: int, scan: int, flags: int, map_vk=None) -> int | None:
+    """Decode a Win32 KBDLLHOOKSTRUCT (vkCode, scanCode, flags) to a USB HID usage ID."""
+    key = WIN_VK_DIRECT.get(vk)
+    if key is not None:
+        return key
+    extended_flag = bool(flags & 1)
+    extended_scan = (scan & 0xE000) == 0xE000
+    if vk == 0x10:  # VK_SHIFT
+        return 229 if (scan & 0xFF) == 0x36 else 225
+    if vk == 0x11:  # VK_CONTROL
+        return 228 if extended_flag or extended_scan or (scan & 0x100) else 224
+    if vk == 0x12:  # VK_MENU
+        return 230 if extended_flag or extended_scan or (scan & 0x100) else 226
+    if scan == 0 and vk in WIN_VK_ZERO_SCAN_NAV:
+        return WIN_VK_ZERO_SCAN_NAV[vk]
+    low_scan = scan & 0xFF
+    full_scan = (low_scan | (0xE000 if (extended_flag or extended_scan) else 0)) if low_scan else 0
+    key = WIN_SCANS.get(full_scan)
+    if key is None and map_vk is not None:
+        # Some firmware / keyboard layouts omit a scan code.
+        # Prefer the physical code, then ask Windows for its VK mapping.
+        mapped = map_vk(vk, 4)
+        extended = mapped | (0xE000 if extended_flag else 0)
+        key = WIN_SCANS.get(extended, WIN_SCANS.get(mapped))
+    return key
 
 # Navigation/clear VKs when software injection omits scanCode (scanCode == 0).
 WIN_VK_ZERO_SCAN_NAV = {

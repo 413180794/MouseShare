@@ -6,7 +6,14 @@ from ctypes import wintypes as W
 from ..elevation import is_elevated as _is_process_elevated, is_pid_elevated
 from ..i18n import tr
 from .base import ALT, MARKER, BaseBackend
-from .keymap import HID_TO_WIN, WIN_SCANS, WIN_VK_DIRECT, WIN_VK_ZERO_SCAN_NAV
+from .keymap import (
+    HID_TO_WIN,
+    MENU_MASK_VKS,
+    WIN_VK_DIRECT,
+    WIN_VK_ZERO_SCAN_NAV,
+    decode_windows_key,
+    is_altgr_fake_ctrl,
+)
 from .windows_cursor import WindowsCursorShield
 
 U = C.WinDLL("user32", use_last_error=True)
@@ -208,6 +215,7 @@ class WindowsBackend(BaseBackend):
         self._cursor_shield = WindowsCursorShield()
         self.captured_moves = self.edge_pressure_moves = self.stationary_hook_moves = 0
         self.focus_switches = self.alt_resyncs = 0
+        self._altgr_passthrough_ctrl = False
 
     def cursor_hidden(self, hidden):
         self._cursor_shield.set_enabled(hidden)
@@ -317,6 +325,7 @@ class WindowsBackend(BaseBackend):
             self._sync_capture_focus(True)
         super().capture(bool(enabled))
         if not enabled:
+            self._altgr_passthrough_ctrl = False
             self._sync_capture_focus(False)
             self._cursor_shield.set_enabled(False)
         self.raw_absolute.clear()
@@ -452,7 +461,7 @@ class WindowsBackend(BaseBackend):
                     # baseline, while remaining invisible to physical input.
                     self.last = (data.pt.x, data.pt.y)
                 return U.CallNextHookEx(None, code, msg, pointer)
-            injected = bool(data.flags & 1)
+            injected = bool(data.flags & 0x03)
             if injected and not (self.captured and self.forward_injected):
                 return U.CallNextHookEx(None, code, msg, pointer)
             x, y = data.pt.x, data.pt.y
@@ -492,35 +501,59 @@ class WindowsBackend(BaseBackend):
             self.emit({"type": "command", "action": "panic"})
         return U.CallNextHookEx(None, code, msg, pointer)
 
+    def _handle_altgr_fake_ctrl_passthrough(self, down):
+        if not self.captured:
+            return False
+        if down:
+            if self.forward_injected and self.should_passthrough({"type": "key", "key": 230, "down": True}):
+                self._altgr_passthrough_ctrl = True
+                return True
+            return False
+        if self._altgr_passthrough_ctrl or 230 in self.active_passthrough_keys:
+            self._altgr_passthrough_ctrl = False
+            self.passthrough_suppressed_keys.discard(224)
+            if 224 in self.forwarded_keys:
+                self.forwarded_injected({"type": "key", "key": 224, "down": False})
+            return True
+        return False
+
+    def _resync_alt_key(self):
+        ralt_down = bool(U.GetAsyncKeyState(0xA5) & 0x8000)
+        lalt_down = bool(U.GetAsyncKeyState(0xA4) & 0x8000)
+        if not self.forward_injected:
+            return 230 if ralt_down else 226
+        if ralt_down and not lalt_down:
+            return None if 230 in self.passthrough_keys else 230
+        if lalt_down and not ralt_down:
+            return None if 226 in self.passthrough_keys else 226
+        if ralt_down:
+            if 230 in self.passthrough_keys and 226 not in self.passthrough_keys:
+                return 226
+            return None if 230 in self.passthrough_keys else 230
+        return None if 226 in self.passthrough_keys else 226
+
     def key_proc(self, code, msg, pointer):
         if code >= 0:
             try:
                 data = C.cast(pointer, C.POINTER(KeyHook)).contents
                 if data.dwExtraInfo != MARKER:
-                    injected = bool(data.flags & 0x10)
+                    injected = bool(data.flags & 0x12)
                     if not injected or (self.captured and self.forward_injected):
-                        key = WIN_VK_DIRECT.get(data.vkCode)
-                        if key is None:
-                            if data.vkCode == 0xA3 and data.scanCode in (0, 0x1D):
-                                key = 228
-                            elif data.vkCode == 0xA5 and data.scanCode in (0, 0x38):
-                                key = 230
-                            elif data.scanCode == 0 and data.vkCode in WIN_VK_ZERO_SCAN_NAV:
-                                key = WIN_VK_ZERO_SCAN_NAV[data.vkCode]
-                            else:
-                                scan = data.scanCode | (0xE000 if data.flags & 1 else 0)
-                                key = WIN_SCANS.get(scan)
-                                if key is None:
-                                    # Some firmware / keyboard layouts omit a scan code.
-                                    # Prefer the physical code, then ask Windows for its VK mapping.
-                                    mapped = U.MapVirtualKeyW(data.vkCode, 4)
-                                    extended = mapped | (0xE000 if data.flags & 1 else 0)
-                                    key = WIN_SCANS.get(extended, WIN_SCANS.get(mapped))
-                        event = {"type": "key", "key": key, "down": msg in (0x0100, 0x0104)} if key else None
+                        down = msg in (0x0100, 0x0104)
+                        if not injected and is_altgr_fake_ctrl(data.vkCode, data.scanCode):
+                            if self._handle_altgr_fake_ctrl_passthrough(down):
+                                return U.CallNextHookEx(None, code, msg, pointer)
+                        key = decode_windows_key(data.vkCode, data.scanCode, data.flags, U.MapVirtualKeyW)
+                        event = {"type": "key", "key": key, "down": down} if key else None
                         if injected:
+                            extra_active = (224,) if self._altgr_passthrough_ctrl else ()
+                            if event and self.passthrough_injected(event, extra_active_keys=extra_active):
+                                return U.CallNextHookEx(None, code, msg, pointer)
                             if event and self.forwarded_injected(event):
                                 return 1
                             if key is None and self.captured:
+                                if self.active_passthrough_keys and data.vkCode in MENU_MASK_VKS:
+                                    return U.CallNextHookEx(None, code, msg, pointer)
                                 return 1
                         else:
                             if event and self.passthrough(event):
@@ -528,9 +561,10 @@ class WindowsBackend(BaseBackend):
                             if (self.captured and event and event["down"] and (data.flags & 0x20)
                                     and key not in ALT and not (self.keys & ALT)
                                     and not (self.active_passthrough_keys & ALT)):
-                                alt_key = 230 if (U.GetAsyncKeyState(0xA5) & 0x8000) else 226
-                                self.alt_resyncs += 1
-                                self.physical({"type": "key", "key": alt_key, "down": True})
+                                alt_key = self._resync_alt_key()
+                                if alt_key:
+                                    self.alt_resyncs += 1
+                                    self.physical({"type": "key", "key": alt_key, "down": True})
                             if event and self.physical(event):
                                 return 1
                             if key is None and self.captured:
@@ -590,6 +624,8 @@ class WindowsBackend(BaseBackend):
         active = []
         for hid, vk in MODIFIER_VKS:
             if U.GetAsyncKeyState(vk) & 0x8000:
+                if self.forward_injected and hid in self.passthrough_keys and hid not in self.keys:
+                    continue
                 active.append(hid)
                 self.keys.add(hid)
             else:

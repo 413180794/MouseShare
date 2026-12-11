@@ -12,7 +12,12 @@ from mouseshare.app import MainWindow
 from mouseshare.config import Settings
 from mouseshare.engine import Engine
 from mouseshare.input.base import NullBackend
-from mouseshare.input.keymap import parse_passthrough_triggers, split_trigger_text
+from mouseshare.input.keymap import (
+    decode_windows_key,
+    is_altgr_fake_ctrl,
+    parse_passthrough_triggers,
+    split_trigger_text,
+)
 from mouseshare.protocol import valid_input
 from mouseshare.security import Identity
 from mouseshare.trigger_picker import KEYBOARD_KEYS, MOUSE_BUTTON_IDS
@@ -385,6 +390,164 @@ def test_trigger_picker_click_sync_old_config_collapsible_and_narrow_layout(tmp_
         picker.setFixedWidth(480)
         app.processEvents()
         assert picker.keyboard.width() >= picker.keyboard.minimumWidth()
+    finally:
+        window.shutdown()
+        window.close()
+        app.processEvents()
+
+
+def test_decode_windows_key_special_modifiers_altgr_and_zero_scan():
+    # AltGr synthetic Left Ctrl uses scanCode 0x21D (bit 0x200 set on 0x1D).
+    assert is_altgr_fake_ctrl(0xA2, 0x21D) is True
+    assert is_altgr_fake_ctrl(0xA2, 0xE21D) is True
+    assert is_altgr_fake_ctrl(0xA2, 0x1D) is False
+    assert is_altgr_fake_ctrl(0xA2, 0) is False
+    assert is_altgr_fake_ctrl(0xA3, 0x21D) is False
+
+    # Unambiguous special/modifier VKs decode reliably regardless of missing/stray EXT flag or scanCode.
+    cases = [
+        # LWin (227): standard ext, missing ext, zero scan, high-byte scan
+        (0x5B, 0x5B, 0x01, 227),
+        (0x5B, 0x5B, 0x00, 227),
+        (0x5B, 0x00, 0x10, 227),
+        (0x5B, 0x15B, 0x00, 227),
+        # RAlt (230): standard ext, missing ext, zero scan, high-byte scan
+        (0xA5, 0x38, 0x21, 230),
+        (0xA5, 0x38, 0x00, 230),
+        (0xA5, 0x00, 0x10, 230),
+        (0xA5, 0x138, 0x00, 230),
+        # RWin (231) & Menu (101) & PrintScreen (70)
+        (0x5C, 0x5C, 0x01, 231),
+        (0x5C, 0x00, 0x10, 231),
+        (0x5D, 0x5D, 0x01, 101),
+        (0x5D, 0x00, 0x10, 101),
+        (0x2C, 0x00, 0x10, 70),
+        # RCtrl (228) & LCtrl (224): stray EXT on LCtrl must not turn it into RCtrl
+        (0xA3, 0x1D, 0x01, 228),
+        (0xA3, 0x11D, 0x00, 228),
+        (0xA3, 0x00, 0x10, 228),
+        (0xA2, 0x1D, 0x11, 224),
+        (0xA2, 0x00, 0x11, 224),
+        # LAlt (226): stray EXT on LAlt must not turn it into RAlt
+        (0xA4, 0x38, 0x11, 226),
+        (0xA4, 0x00, 0x11, 226),
+        # LShift (225) & RShift (229): RShift with LLKHF_EXTENDED still maps to 229
+        (0xA0, 0x2A, 0x00, 225),
+        (0xA0, 0x00, 0x10, 225),
+        (0xA1, 0x36, 0x01, 229),
+        (0xA1, 0x36, 0x11, 229),
+        (0xA1, 0x00, 0x10, 229),
+        # Generic modifier VKs injected by macro tools (VK_SHIFT, VK_CONTROL, VK_MENU)
+        (0x10, 0x2A, 0x10, 225),
+        (0x10, 0x36, 0x11, 229),
+        (0x11, 0x00, 0x10, 224),
+        (0x11, 0x00, 0x11, 228),
+        (0x12, 0x00, 0x10, 226),
+        (0x12, 0x00, 0x11, 230),
+    ]
+    for vk, scan, flags, expected in cases:
+        assert decode_windows_key(vk, scan, flags) == expected
+
+
+def test_passthrough_injected_suppresses_macro_modifier_release_restore_and_dangling_keys():
+    emitted = []
+    backend = NullBackend(lambda event: emitted.append(event) or True)
+    backend.configure(
+        forward_injected=True,
+        passthrough_triggers=['LWin', 'RAlt', 'RWin', 'Menu', 'RCtrl', 'LShift', 'RShift'],
+    )
+    backend.capture(True)
+
+    # 1. Macro triggered by LWin temporarily releases LWin, sends Q, then restores LWin.
+    assert backend.passthrough(dict(type='key', key=227, down=True))
+    assert backend.passthrough_injected(dict(type='key', key=227, down=False))
+    assert not backend.passthrough_injected(dict(type='key', key=20, down=True))
+    assert backend.forwarded_injected(dict(type='key', key=20, down=True))
+    assert backend.forwarded_injected(dict(type='key', key=20, down=False))
+    assert backend.passthrough_injected(dict(type='key', key=227, down=True))
+    assert backend.passthrough(dict(type='key', key=227, down=False))
+    assert emitted == [
+        dict(type='key', key=20, down=True, _injected=True),
+        dict(type='key', key=20, down=False, _injected=True),
+    ]
+    assert not backend.forwarded_keys and not backend.passthrough_suppressed_keys
+
+    # 2. Macro triggered by RAlt on AltGr layout releases/restores BOTH LCtrl (extra_active) and RAlt.
+    emitted.clear()
+    assert backend.passthrough(dict(type='key', key=230, down=True))
+    assert backend.passthrough_injected(dict(type='key', key=224, down=False), extra_active_keys=(224,))
+    assert backend.passthrough_injected(dict(type='key', key=230, down=False), extra_active_keys=(224,))
+    assert backend.forwarded_injected(dict(type='key', key=226, down=True))
+    assert backend.forwarded_injected(dict(type='key', key=20, down=True))
+    assert backend.forwarded_injected(dict(type='key', key=20, down=False))
+    assert backend.forwarded_injected(dict(type='key', key=226, down=False))
+    assert backend.passthrough_injected(dict(type='key', key=224, down=True), extra_active_keys=(224,))
+    assert backend.passthrough_injected(dict(type='key', key=230, down=True), extra_active_keys=(224,))
+    assert backend.passthrough(dict(type='key', key=230, down=False))
+    assert emitted == [
+        dict(type='key', key=226, down=True, _injected=True),
+        dict(type='key', key=20, down=True, _injected=True),
+        dict(type='key', key=20, down=False, _injected=True),
+        dict(type='key', key=226, down=False, _injected=True),
+    ]
+    assert not backend.forwarded_keys and not backend.passthrough_suppressed_keys
+
+    # 3. Macro intentionally sending LWin+D while LWin is held forwards cleanly without suppression.
+    emitted.clear()
+    assert backend.passthrough(dict(type='key', key=227, down=True))
+    assert not backend.passthrough_injected(dict(type='key', key=227, down=True))
+    assert backend.forwarded_injected(dict(type='key', key=227, down=True))
+    assert backend.forwarded_injected(dict(type='key', key=7, down=True))
+    assert backend.forwarded_injected(dict(type='key', key=7, down=False))
+    assert not backend.passthrough_injected(dict(type='key', key=227, down=False))
+    assert backend.forwarded_injected(dict(type='key', key=227, down=False))
+    assert backend.passthrough(dict(type='key', key=227, down=False))
+    assert emitted == [
+        dict(type='key', key=227, down=True, _injected=True),
+        dict(type='key', key=7, down=True, _injected=True),
+        dict(type='key', key=7, down=False, _injected=True),
+        dict(type='key', key=227, down=False, _injected=True),
+    ]
+
+    # 4. Dangling injected modifier press on B is auto-released when physical trigger key is released.
+    emitted.clear()
+    assert backend.passthrough(dict(type='key', key=230, down=True))
+    assert backend.forwarded_injected(dict(type='key', key=230, down=True))
+    assert backend.passthrough(dict(type='key', key=230, down=False))
+    assert emitted == [
+        dict(type='key', key=230, down=True, _injected=True),
+        dict(type='key', key=230, down=False, _injected=True),
+    ]
+    assert not backend.forwarded_keys
+
+    # 5. Default-off (forward_injected=False) never activates passthrough_injected.
+    backend.configure(forward_injected=False, passthrough_triggers=['LWin', 'RAlt'])
+    assert not backend.passthrough_injected(dict(type='key', key=227, down=False))
+
+
+def test_trigger_picker_bottom_row_and_shift_special_keys_persist_exact_hid_codes(tmp_path):
+    app = QApplication.instance() or QApplication([])
+    apply_theme(app)
+    settings = Settings(tmp_path)
+    settings.set(language='zh_CN', forward_injected=True)
+    window = MainWindow(settings, Identity(tmp_path), demo=True)
+    try:
+        picker = window.trigger_picker
+        picker.set_controls_enabled(True)
+        window.stack.setCurrentIndex(1)
+        window.resize(1060, 820)
+        window.show()
+        app.processEvents()
+
+        special = ['LWin', 'RAlt', 'RWin', 'Menu', 'RCtrl', 'LShift', 'RShift']
+        for name in special:
+            rect = picker.keyboard.key_rect(name)
+            assert rect is not None
+            QTest.mouseClick(picker.keyboard, Qt.MouseButton.LeftButton, pos=rect.center().toPoint())
+        assert picker.triggers() == special
+        window.save_settings()
+        assert Settings(tmp_path).get('passthrough_triggers') == special
+        assert window.backend.passthrough_keys == frozenset({227, 230, 231, 101, 228, 225, 229})
     finally:
         window.shutdown()
         window.close()

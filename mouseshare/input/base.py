@@ -30,6 +30,7 @@ class BaseBackend:
         self.passthrough_keys = frozenset()
         self.active_passthrough_buttons = set()
         self.active_passthrough_keys = set()
+        self.passthrough_suppressed_keys = set()
         self.injected_keys = set()
         self.injected_buttons = set()
         self.inject_lock = threading.RLock()
@@ -144,7 +145,27 @@ class BaseBackend:
                 self.active_passthrough_keys.add(key)
             else:
                 self.active_passthrough_keys.discard(key)
+                self.passthrough_suppressed_keys.discard(key)
+                if key in MODIFIERS and key in self.forwarded_keys:
+                    self.forwarded_injected({"type": "key", "key": key, "down": False})
         return True
+
+    def passthrough_injected(self, event, *, extra_active_keys=()):
+        """Pass macro-synthesized release/restore of a physically held passthrough modifier locally."""
+        if not (self.captured and self.forward_injected) or event["type"] != "key":
+            return False
+        key, down = event["key"], bool(event["down"])
+        if key not in MODIFIERS:
+            return False
+        if key not in self.active_passthrough_keys and key not in extra_active_keys:
+            return False
+        if not down and key not in self.forwarded_keys:
+            self.passthrough_suppressed_keys.add(key)
+            return True
+        if down and key in self.passthrough_suppressed_keys:
+            self.passthrough_suppressed_keys.discard(key)
+            return True
+        return False
 
     def forwarded_injected(self, event):
         if not (self.captured and self.forward_injected):
@@ -175,6 +196,7 @@ class BaseBackend:
             self.forwarded_buttons.clear()
             self.active_passthrough_keys.clear()
             self.active_passthrough_buttons.clear()
+            self.passthrough_suppressed_keys.clear()
 
     def cursor_hidden(self, hidden):
         self.cursor_is_hidden = bool(hidden)
