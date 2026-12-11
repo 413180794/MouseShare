@@ -709,3 +709,548 @@ def test_windows_foreground_elevated_detection(tmp_path, monkeypatch):
     assert backend.foreground_elevated() == (False, '')
 
 
+def test_windows_lwin_ralt_altgr_and_special_modifier_passthrough(tmp_path, monkeypatch):
+    from mouseshare.input.windows import KeyHook, U
+
+    engine, backend, hook, raw, drain, cursor, messages = source(tmp_path, monkeypatch)
+    monkeypatch.setattr(U, 'CallNextHookEx', lambda *args: 0)
+    monkeypatch.setattr(U, 'MapVirtualKeyW', lambda vk, mode: {0x51: 0x10, 0x31: 0x02}.get(vk, 0))
+    held_vks = set()
+    monkeypatch.setattr(U, 'GetAsyncKeyState', lambda vk: -32768 if vk in held_vks else 0)
+
+    hook(*cursor)
+    raw(8, 0)
+    drain()
+    engine.receive(dict(type='entered'))
+    assert engine.state == 'sending' and backend.captured
+    messages.clear()
+
+    backend.configure(
+        forward_injected=True,
+        passthrough_triggers=['LWin', 'RAlt', 'RWin', 'Menu', 'RCtrl', 'LShift', 'RShift'],
+    )
+
+    # 1. Physical LWin down/up (even without LLKHF_EXTENDED) passes through; macro releases/restores
+    #    LWin + injects vkE8 menu mask key + sends Q -> B receives ONLY Q, zero stuck LWin!
+    lwin_phys_down = KeyHook(vkCode=0x5B, scanCode=0x5B, flags=0x00, dwExtraInfo=0)
+    lwin_inj_up = KeyHook(vkCode=0x5B, scanCode=0, flags=0x90, dwExtraInfo=0)
+    mask_down = KeyHook(vkCode=0xE8, scanCode=0, flags=0x10, dwExtraInfo=0)
+    mask_up = KeyHook(vkCode=0xE8, scanCode=0, flags=0x90, dwExtraInfo=0)
+    q_inj_down = KeyHook(vkCode=0x51, scanCode=0, flags=0x10, dwExtraInfo=0)
+    q_inj_up = KeyHook(vkCode=0x51, scanCode=0, flags=0x90, dwExtraInfo=0)
+    lwin_inj_down = KeyHook(vkCode=0x5B, scanCode=0, flags=0x10, dwExtraInfo=0)
+    lwin_phys_up = KeyHook(vkCode=0x5B, scanCode=0x5B, flags=0x81, dwExtraInfo=0)
+
+    assert backend.key_proc(0, 0x0100, ctypes.addressof(lwin_phys_down)) == 0
+    assert backend.key_proc(0, 0x0101, ctypes.addressof(lwin_inj_up)) == 0
+    assert backend.key_proc(0, 0x0100, ctypes.addressof(mask_down)) == 0
+    assert backend.key_proc(0, 0x0101, ctypes.addressof(mask_up)) == 0
+    assert backend.key_proc(0, 0x0100, ctypes.addressof(q_inj_down)) == 1
+    assert backend.key_proc(0, 0x0101, ctypes.addressof(q_inj_up)) == 1
+    assert backend.key_proc(0, 0x0100, ctypes.addressof(lwin_inj_down)) == 0
+    assert backend.key_proc(0, 0x0101, ctypes.addressof(lwin_phys_up)) == 0
+    drain()
+    assert messages == [
+        dict(type='key', key=20, down=True),
+        dict(type='key', key=20, down=False),
+    ]
+    assert not backend.keys and not backend.forwarded_keys and not backend.active_passthrough_keys
+
+    # 2. Physical RAlt on AltGr layout: synthetic fake LCtrl (scanCode 0x21D) + VK_RMENU pass through
+    #    on press, key-repeat, and release; fake LCtrl NEVER leaks to B or pollutes backend.keys!
+    messages.clear()
+    fake_lctrl_down = KeyHook(vkCode=0xA2, scanCode=0x21D, flags=0x00, dwExtraInfo=0)
+    fake_lctrl_up = KeyHook(vkCode=0xA2, scanCode=0x21D, flags=0x80, dwExtraInfo=0)
+    ralt_down = KeyHook(vkCode=0xA5, scanCode=0x38, flags=0x21, dwExtraInfo=0)
+    ralt_up = KeyHook(vkCode=0xA5, scanCode=0x38, flags=0x81, dwExtraInfo=0)
+    lctrl_inj_up = KeyHook(vkCode=0xA2, scanCode=0, flags=0x90, dwExtraInfo=0)
+    lctrl_inj_down = KeyHook(vkCode=0xA2, scanCode=0, flags=0x10, dwExtraInfo=0)
+    ralt_inj_up = KeyHook(vkCode=0xA5, scanCode=0, flags=0x90, dwExtraInfo=0)
+    ralt_inj_down = KeyHook(vkCode=0xA5, scanCode=0, flags=0x10, dwExtraInfo=0)
+    lalt_inj_down = KeyHook(vkCode=0xA4, scanCode=0x38, flags=0x11, dwExtraInfo=0)  # stray EXT stays LAlt
+    lalt_inj_up = KeyHook(vkCode=0xA4, scanCode=0x38, flags=0x91, dwExtraInfo=0)
+
+    assert backend.key_proc(0, 0x0100, ctypes.addressof(fake_lctrl_down)) == 0
+    assert backend.key_proc(0, 0x0104, ctypes.addressof(ralt_down)) == 0
+    assert not backend.keys and backend._altgr_passthrough_ctrl is True
+    # Key repeat while held
+    assert backend.key_proc(0, 0x0100, ctypes.addressof(fake_lctrl_down)) == 0
+    assert backend.key_proc(0, 0x0104, ctypes.addressof(ralt_down)) == 0
+    # Macro temporarily releases AltGr (LCtrl+RAlt), injects LAlt+Q, restores AltGr
+    assert backend.key_proc(0, 0x0101, ctypes.addressof(lctrl_inj_up)) == 0
+    assert backend.key_proc(0, 0x0101, ctypes.addressof(ralt_inj_up)) == 0
+    assert backend.key_proc(0, 0x0104, ctypes.addressof(lalt_inj_down)) == 1
+    assert backend.key_proc(0, 0x0104, ctypes.addressof(q_inj_down)) == 1
+    assert backend.key_proc(0, 0x0105, ctypes.addressof(q_inj_up)) == 1
+    assert backend.key_proc(0, 0x0101, ctypes.addressof(lalt_inj_up)) == 1
+    assert backend.key_proc(0, 0x0100, ctypes.addressof(lctrl_inj_down)) == 0
+    assert backend.key_proc(0, 0x0100, ctypes.addressof(ralt_inj_down)) == 0
+    # Release AltGr
+    assert backend.key_proc(0, 0x0101, ctypes.addressof(fake_lctrl_up)) == 0
+    assert backend.key_proc(0, 0x0101, ctypes.addressof(ralt_up)) == 0
+    drain()
+    assert messages == [
+        dict(type='key', key=226, down=True),
+        dict(type='key', key=20, down=True),
+        dict(type='key', key=20, down=False),
+        dict(type='key', key=226, down=False),
+    ]
+    assert not backend.keys and not backend.forwarded_keys and not backend._altgr_passthrough_ctrl
+
+    # 3. Other special keys (RWin, Menu, RCtrl, LShift, RShift with LLKHF_EXTENDED) all pass through cleanly.
+    messages.clear()
+    for vk, scan, flags in (
+        (0x5C, 0x5C, 0x01),  # RWin
+        (0x5D, 0x5D, 0x01),  # Menu
+        (0xA3, 0x11D, 0x00), # RCtrl with high-byte scan
+        (0xA0, 0x2A, 0x00),  # LShift
+        (0xA1, 0x36, 0x01),  # RShift with LLKHF_EXTENDED
+    ):
+        kd = KeyHook(vkCode=vk, scanCode=scan, flags=flags, dwExtraInfo=0)
+        ku = KeyHook(vkCode=vk, scanCode=scan, flags=flags | 0x80, dwExtraInfo=0)
+        assert backend.key_proc(0, 0x0100, ctypes.addressof(kd)) == 0
+        assert backend.key_proc(0, 0x0101, ctypes.addressof(ku)) == 0
+    drain()
+    assert messages == [] and not backend.keys and not backend.active_passthrough_keys
+
+    # 4. LLKHF_ALTDOWN resync and active_modifiers() never leak passthrough RAlt/LWin onto B.
+    held_vks.update({0x5B, 0xA5})
+    assert backend.active_modifiers() == []
+    assert not backend.keys
+    e_with_alt = KeyHook(vkCode=0x45, scanCode=0x12, flags=0x20, dwExtraInfo=0)
+    e_up = KeyHook(vkCode=0x45, scanCode=0x12, flags=0x80, dwExtraInfo=0)
+    assert backend.key_proc(0, 0x0104, ctypes.addressof(e_with_alt)) == 1
+    assert backend.key_proc(0, 0x0101, ctypes.addressof(e_up)) == 1
+    drain()
+    assert messages == [dict(type='key', key=8, down=True), dict(type='key', key=8, down=False)]
+
+    # 5. Default-off (forward_injected=False) preserves exact original behavior:
+    #    LWin/RAlt/AltGr fake LCtrl forward normally and injected keys are ignored.
+    messages.clear()
+    backend.configure(forward_injected=False, passthrough_triggers=['LWin', 'RAlt'])
+    assert backend.active_modifiers() == [227, 230]
+    backend.keys.clear()
+    held_vks.clear()
+    assert backend.key_proc(0, 0x0100, ctypes.addressof(q_inj_down)) == 0
+    assert backend.key_proc(0, 0x0100, ctypes.addressof(fake_lctrl_down)) == 1
+    assert backend.key_proc(0, 0x0101, ctypes.addressof(fake_lctrl_up)) == 1
+    assert backend.key_proc(0, 0x0100, ctypes.addressof(lwin_phys_down)) == 1
+    assert backend.key_proc(0, 0x0101, ctypes.addressof(lwin_phys_up)) == 1
+    drain()
+    assert messages == [
+        dict(type='key', key=224, down=True),
+        dict(type='key', key=224, down=False),
+        dict(type='key', key=227, down=True),
+        dict(type='key', key=227, down=False),
+    ]
+
+
+def test_windows_ahk_default_ctrl_mask_generic_vk_intentional_combo_altgr_route_and_diag_log(tmp_path, monkeypatch):
+    import json
+    from mouseshare.input.windows import KeyHook, U
+    from mouseshare.macro_log import macro_log
+
+    engine, backend, hook, raw, drain, cursor, messages = source(tmp_path, monkeypatch)
+    monkeypatch.setattr(U, 'CallNextHookEx', lambda *args: 0)
+    monkeypatch.setattr(U, 'MapVirtualKeyW', lambda vk, mode: {0x51: 0x10, 0x52: 0x13, 0x43: 0x2E}.get(vk, 0))
+    held_vks = set()
+    monkeypatch.setattr(U, 'GetAsyncKeyState', lambda vk: -32768 if vk in held_vks else 0)
+
+    hook(*cursor)
+    raw(8, 0)
+    drain()
+    engine.receive(dict(type='entered'))
+    assert engine.state == 'sending' and backend.captured
+    messages.clear()
+
+    try:
+        engine.settings.set(
+            forward_injected=True,
+            passthrough_triggers=['LWin', 'RAlt', 'RShift'],
+            macro_diagnostics=True,
+        )
+        engine.sync_backend_settings()
+
+        # 1. AHK default MenuMaskKey (vk11/sc1D Ctrl) on LWin trigger:
+        #    BOTH Ctrl mask events return 0 (delivered to local A to suppress Start menu) while Q forwards,
+        #    LWin restore is suppressed, and zero keys stay stuck on B.
+        lwin_down = KeyHook(vkCode=0x5B, scanCode=0x5B, flags=0x01, dwExtraInfo=0)
+        lwin_up = KeyHook(vkCode=0x5B, scanCode=0x5B, flags=0x81, dwExtraInfo=0)
+        ctrl_mask_down = KeyHook(vkCode=0x11, scanCode=0x1D, flags=0x10, dwExtraInfo=0)
+        ctrl_mask_up = KeyHook(vkCode=0x11, scanCode=0x1D, flags=0x90, dwExtraInfo=0)
+        lwin_inj_up = KeyHook(vkCode=0x5B, scanCode=0, flags=0x90, dwExtraInfo=0)
+        lwin_inj_down = KeyHook(vkCode=0x5B, scanCode=0, flags=0x10, dwExtraInfo=0)
+        q_inj_down = KeyHook(vkCode=0x51, scanCode=0, flags=0x10, dwExtraInfo=0)
+        q_inj_up = KeyHook(vkCode=0x51, scanCode=0, flags=0x90, dwExtraInfo=0)
+
+        assert backend.key_proc(0, 0x0100, ctypes.addressof(lwin_down)) == 0
+        assert backend.key_proc(0, 0x0100, ctypes.addressof(ctrl_mask_down)) == 0  # reaches A too!
+        assert backend.key_proc(0, 0x0101, ctypes.addressof(lwin_inj_up)) == 0
+        assert backend.key_proc(0, 0x0101, ctypes.addressof(ctrl_mask_up)) == 0    # reaches A too!
+        assert backend.key_proc(0, 0x0100, ctypes.addressof(q_inj_down)) == 1
+        assert backend.key_proc(0, 0x0101, ctypes.addressof(q_inj_up)) == 1
+        assert backend.key_proc(0, 0x0100, ctypes.addressof(lwin_inj_down)) == 0
+        assert backend.key_proc(0, 0x0101, ctypes.addressof(lwin_up)) == 0
+        # Post-release vkE8 mask (Issue #4) also passes locally even though active_passthrough_keys is empty!
+        mask_e8_down = KeyHook(vkCode=0xE8, scanCode=0, flags=0x10, dwExtraInfo=0)
+        mask_e8_up = KeyHook(vkCode=0xE8, scanCode=0, flags=0x90, dwExtraInfo=0)
+        assert backend.key_proc(0, 0x0100, ctypes.addressof(mask_e8_down)) == 0
+        assert backend.key_proc(0, 0x0101, ctypes.addressof(mask_e8_up)) == 0
+        drain()
+        assert messages == [
+            dict(type='key', key=224, down=True),
+            dict(type='key', key=224, down=False),
+            dict(type='key', key=20, down=True),
+            dict(type='key', key=20, down=False),
+        ]
+        assert not backend.forwarded_keys and not backend.active_passthrough_keys
+
+        # 2. Intentional Win+R after releasing LWin (Issue #3): B receives full Win+R, not just R!
+        messages.clear()
+        r_inj_down = KeyHook(vkCode=0x52, scanCode=0, flags=0x10, dwExtraInfo=0)
+        r_inj_up = KeyHook(vkCode=0x52, scanCode=0, flags=0x90, dwExtraInfo=0)
+        assert backend.key_proc(0, 0x0100, ctypes.addressof(lwin_down)) == 0
+        assert backend.key_proc(0, 0x0101, ctypes.addressof(lwin_inj_up)) == 0
+        assert backend.key_proc(0, 0x0100, ctypes.addressof(lwin_inj_down)) == 1
+        assert backend.key_proc(0, 0x0100, ctypes.addressof(r_inj_down)) == 1
+        assert backend.key_proc(0, 0x0101, ctypes.addressof(r_inj_up)) == 1
+        assert backend.key_proc(0, 0x0101, ctypes.addressof(lwin_inj_up)) == 1
+        assert backend.key_proc(0, 0x0101, ctypes.addressof(lwin_up)) == 0
+        drain()
+        assert messages == [
+            dict(type='key', key=227, down=True),
+            dict(type='key', key=21, down=True),
+            dict(type='key', key=21, down=False),
+            dict(type='key', key=227, down=False),
+        ]
+        assert not backend.forwarded_keys
+
+        # 3. Generic VK_MENU release/restore on US layout RAlt trigger (Issue #2): zero stuck LAlt on B!
+        messages.clear()
+        ralt_down = KeyHook(vkCode=0xA5, scanCode=0x38, flags=0x21, dwExtraInfo=0)
+        ralt_up = KeyHook(vkCode=0xA5, scanCode=0x38, flags=0x81, dwExtraInfo=0)
+        vk_menu_up = KeyHook(vkCode=0x12, scanCode=0x38, flags=0x90, dwExtraInfo=0)
+        vk_menu_down = KeyHook(vkCode=0x12, scanCode=0x38, flags=0x10, dwExtraInfo=0)
+        assert backend.key_proc(0, 0x0104, ctypes.addressof(ralt_down)) == 0
+        assert backend.key_proc(0, 0x0101, ctypes.addressof(vk_menu_up)) == 0
+        assert backend.key_proc(0, 0x0100, ctypes.addressof(q_inj_down)) == 1
+        assert backend.key_proc(0, 0x0101, ctypes.addressof(q_inj_up)) == 1
+        assert backend.key_proc(0, 0x0104, ctypes.addressof(vk_menu_down)) == 1  # LAlt never held on A
+        assert backend.key_proc(0, 0x0101, ctypes.addressof(ralt_up)) == 0
+        drain()
+        assert messages == [
+            dict(type='key', key=20, down=True),
+            dict(type='key', key=20, down=False),
+        ]
+        assert not backend.forwarded_keys
+
+        # 4. AltGr held during active_modifiers() (Issue #5): fake LCtrl (224) is skipped & never pollutes keys!
+        messages.clear()
+        fake_lctrl_down = KeyHook(vkCode=0xA2, scanCode=0x21D, flags=0x00, dwExtraInfo=0)
+        fake_lctrl_up = KeyHook(vkCode=0xA2, scanCode=0x21D, flags=0x80, dwExtraInfo=0)
+        assert backend.key_proc(0, 0x0100, ctypes.addressof(fake_lctrl_down)) == 0
+        assert backend.key_proc(0, 0x0104, ctypes.addressof(ralt_down)) == 0
+        held_vks.update({0xA2, 0xA5})
+        assert backend.active_modifiers() == []
+        assert not backend.keys
+        assert backend.key_proc(0, 0x0101, ctypes.addressof(fake_lctrl_up)) == 0
+        assert backend.key_proc(0, 0x0101, ctypes.addressof(ralt_up)) == 0
+        held_vks.clear()
+        assert not backend.keys and not backend._altgr_passthrough_ctrl
+
+        # 5. Real LCtrl + passthrough RAlt with feature ON: real LCtrl stays cleanly tracked on B!
+        messages.clear()
+        real_lctrl_down = KeyHook(vkCode=0xA2, scanCode=0x1D, flags=0x00, dwExtraInfo=0)
+        real_lctrl_up = KeyHook(vkCode=0xA2, scanCode=0x1D, flags=0x80, dwExtraInfo=0)
+        assert backend.key_proc(0, 0x0100, ctypes.addressof(real_lctrl_down)) == 1
+        assert backend.key_proc(0, 0x0104, ctypes.addressof(ralt_down)) == 0
+        assert backend.key_proc(0, 0x0101, ctypes.addressof(ralt_up)) == 0
+        assert backend.key_proc(0, 0x0101, ctypes.addressof(real_lctrl_up)) == 1
+        drain()
+        assert messages == [
+            dict(type='key', key=224, down=True),
+            dict(type='key', key=224, down=False),
+        ]
+        assert not backend.keys
+
+        # 6. Feature ON with RAlt NOT a trigger: AltGr behaves identically to main (forwards cleanly).
+        messages.clear()
+        backend.configure(forward_injected=True, passthrough_triggers=['LWin'], macro_diagnostics=True)
+        assert backend.key_proc(0, 0x0100, ctypes.addressof(fake_lctrl_down)) == 1
+        assert backend.key_proc(0, 0x0104, ctypes.addressof(ralt_down)) == 1
+        assert backend.key_proc(0, 0x0101, ctypes.addressof(fake_lctrl_up)) == 1
+        assert backend.key_proc(0, 0x0101, ctypes.addressof(ralt_up)) == 1
+        drain()
+        assert messages == [
+            dict(type='key', key=224, down=True),
+            dict(type='key', key=230, down=True),
+            dict(type='key', key=224, down=False),
+            dict(type='key', key=230, down=False),
+        ]
+        assert not backend.keys
+
+        # 7. Diagnostic log keeps trigger/modifier vk/scan/flags; character keys are anonymous, typing absent.
+        normal_a_down = KeyHook(vkCode=0x41, scanCode=0x1E, flags=0x00, dwExtraInfo=0)
+        normal_a_up = KeyHook(vkCode=0x41, scanCode=0x1E, flags=0x80, dwExtraInfo=0)
+        assert backend.key_proc(0, 0x0100, ctypes.addressof(normal_a_down)) == 1
+        assert backend.key_proc(0, 0x0101, ctypes.addressof(normal_a_up)) == 1
+        macro_log.flush()
+        log_file = tmp_path / 'macro-diagnostics.log'
+        assert log_file.exists()
+        rows = [json.loads(line) for line in log_file.read_text(encoding='utf-8').splitlines()]
+        assert any(r.get('vk') == '0x5B' and r.get('action') == 'passthrough' for r in rows)
+        assert any(r.get('vk') == '0x11' and r.get('action') == 'dual_delivered_ctrl' for r in rows)
+        assert any(r.get('action') == 'forwarded_injected' and r.get('kind') == 'other'
+                   and 'vk' not in r and 'scan' not in r for r in rows)
+        assert not any(r.get('vk') in ('0x51', '0x41') for r in rows)
+    finally:
+        macro_log.configure(False)
+
+
+def test_windows_macro_modifiers_follow_event_order_not_timers(tmp_path, monkeypatch):
+    import json
+    import time
+
+    from mouseshare.input.windows import KeyHook, U
+    from mouseshare.macro_log import macro_log
+
+    engine, backend, hook, raw, drain, cursor, messages = source(tmp_path, monkeypatch)
+    monkeypatch.setattr(U, 'CallNextHookEx', lambda *args: 0)
+    monkeypatch.setattr(U, 'MapVirtualKeyW', lambda vk, mode: {
+        0x51: 0x10, 0x52: 0x13, 0x44: 0x20, 0x09: 0x0F, 0x50: 0x19}.get(vk, 0))
+    monkeypatch.setattr(U, 'GetAsyncKeyState', lambda vk: 0)
+    clock = [1000.0]
+    monkeypatch.setattr(time, 'monotonic', lambda: clock[0])
+
+    hook(*cursor)
+    raw(8, 0)
+    drain()
+    engine.receive(dict(type='entered'))
+    assert engine.state == 'sending' and backend.captured
+    messages.clear()
+    backend.configure(forward_injected=True, passthrough_triggers=['LWin', 'RAlt'])
+    INJ, EXT = 0x10, 0x01
+
+    def key(vk, scan, flags, down, after=0.0):
+        clock[0] += after
+        value = KeyHook(vkCode=vk, scanCode=scan, flags=flags | (0 if down else 0x80), dwExtraInfo=0)
+        return backend.key_proc(0, 0x0100 if down else 0x0101, ctypes.addressof(value))
+
+    def sent():
+        drain()
+        out = [(m['key'], m['down']) for m in messages if m.get('type') == 'key']
+        messages.clear()
+        return out
+
+    def lwin(flags, down, after=0.0):
+        return key(0x5B, 0x5B, flags | EXT, down, after)
+
+    def tap(vk, scan, flags=INJ):
+        return key(vk, scan, flags, True), key(vk, scan, flags, False)
+
+    # 1. Long macro: releases LWin, types Q, the user lets go, then the macro sends Win+D.
+    #    Whatever the gap (0.01 s ... 5 s), B gets Win+D and A is left with nothing held.
+    for gap in (0.01, 0.2, 0.8, 5.0):
+        assert lwin(0, True) == 0
+        assert lwin(INJ, False) == 0
+        assert tap(0x51, 0x10) == (1, 1)
+        assert lwin(0, False, after=0.05) == 0
+        assert lwin(INJ, True, after=gap) == 1
+        assert tap(0x44, 0x20) == (1, 1)
+        assert lwin(INJ, False) == 1
+        assert sent() == [(20, True), (20, False), (227, True), (7, True), (7, False), (227, False)]
+        assert not backend.forwarded_keys
+
+    # 2. Blind restore after the physical release goes nowhere (any delay); the next physical
+    #    press ends the wait, so a later payload never inherits Win.
+    for gap in (0.01, 0.2, 5.0):
+        assert lwin(0, True) == 0
+        assert lwin(INJ, False) == 0
+        assert tap(0x51, 0x10) == (1, 1)
+        assert lwin(0, False, after=0.05) == 0
+        assert lwin(INJ, True, after=gap) == 1
+        assert tap(0x52, 0x13, 0) == (1, 1)
+        assert tap(0x51, 0x10) == (1, 1)
+        assert sent() == [(20, True), (20, False), (21, True), (21, False), (20, True), (20, False)]
+        assert not backend.forwarded_keys and not backend.deferred_downs
+
+    # 3. Release, intentional Win+R, then restore: no trailing lone Win tap on B.
+    assert lwin(0, True) == 0
+    assert lwin(INJ, False) == 0
+    assert lwin(INJ, True) == 1
+    assert tap(0x52, 0x13) == (1, 1)
+    assert lwin(INJ, False) == 1
+    assert lwin(INJ, True) == 0
+    assert lwin(0, False) == 0
+    assert sent() == [(227, True), (21, True), (21, False), (227, False)]
+
+    # 4. Release, payload, Win+D, restore while held: B gets Q then Win+D; A keeps only the held key.
+    assert lwin(0, True) == 0
+    assert lwin(INJ, False) == 0
+    assert tap(0x51, 0x10) == (1, 1)
+    assert lwin(INJ, True) == 0
+    assert tap(0x44, 0x20) == (1, 1)
+    assert lwin(INJ, False) == 1
+    assert lwin(INJ, True) == 0
+    assert lwin(0, False) == 0
+    assert sent() == [(20, True), (20, False), (227, True), (7, True), (7, False), (227, False)]
+    assert not backend.forwarded_keys and not backend.mirrored_keys
+
+    # 5. RAlt trigger: release, payload, LAlt+Tab, restore -> exact LAlt+Tab on B; LAlt never on A.
+    assert key(0xA5, 0x38, EXT | 0x20, True) == 0
+    assert key(0xA5, 0x38, INJ | EXT, False) == 0
+    assert tap(0x51, 0x10) == (1, 1)
+    assert key(0xA4, 0x38, INJ, True) == 1
+    assert tap(0x09, 0x0F, INJ | 0x20) == (1, 1)
+    assert key(0xA4, 0x38, INJ, False) == 1
+    assert key(0xA5, 0x38, INJ | EXT, True) == 0
+    assert key(0xA5, 0x38, EXT, False) == 0
+    assert sent() == [(20, True), (20, False), (226, True), (43, True), (43, False), (226, False)]
+
+    # 5b. G-Mouse style generic keybd_event (scanCode 0): RAlt held, VK_MENU/VK_CONTROL/VK_SHIFT
+    #     released, payload, VK_MENU restored -> B gets only Q; nothing stays held on either side.
+    assert key(0xA5, 0x38, EXT | 0x20, True) == 0
+    assert key(0x12, 0, INJ, False) == 0
+    assert key(0x11, 0, INJ, False) == 1
+    assert key(0x10, 0, INJ, False) == 1
+    assert tap(0x51, 0x10) == (1, 1)
+    assert key(0x12, 0, INJ, True) == 1
+    assert key(0xA5, 0x38, EXT, False) == 0
+    assert sent() == [(224, False), (225, False), (20, True), (20, False)]
+    assert not backend.forwarded_keys and not backend.pending_restores
+
+    # 6. AHK's Ctrl mask right after the Win release reaches A as well, regardless of delay;
+    #    any other key in between closes that window and Ctrl goes to B only.
+    assert lwin(0, True) == 0
+    assert lwin(0, False) == 0
+    assert key(0x11, 0x1D, INJ, True, after=5.0) == 0
+    assert key(0x11, 0x1D, INJ, False) == 0
+    assert lwin(0, True) == 0
+    assert lwin(0, False) == 0
+    assert tap(0x52, 0x13, 0) == (1, 1)
+    assert tap(0x11, 0x1D) == (1, 1)
+    assert sent() == [(224, True), (224, False), (21, True), (21, False), (224, True), (224, False)]
+
+    # 7. KEYEVENTF_UNICODE text (VK_PACKET, scanCode = UTF-16 unit) never becomes a key on B.
+    for ch in '东中文A1':
+        assert tap(0xE7, ord(ch)) == (1, 1)
+    assert sent() == []
+
+    # 8. Diagnostics: only while sharing with forwarding on; trigger/modifiers keep vk/scan,
+    #    character keys and text are anonymous; nothing is recorded once back on this computer.
+    try:
+        engine.settings.set(forward_injected=True, passthrough_triggers=['LWin', 'RAlt'], macro_diagnostics=True)
+        engine.sync_backend_settings()
+        assert lwin(0, True) == 0
+        assert lwin(INJ, False) == 0
+        assert tap(0x51, 0x10) == (1, 1)
+        assert tap(0xE7, ord('密')) == (1, 1)
+        assert lwin(INJ, True) == 0
+        assert lwin(0, False) == 0
+        assert tap(0x41, 0x1E, 0) == (1, 1)
+        engine.release(True)
+        assert not backend.captured
+        assert tap(0xE7, ord('p')) == (0, 0)
+        assert tap(0x50, 0x19) == (0, 0)
+        macro_log.flush()
+        rows = [json.loads(line) for line in (tmp_path / 'macro-diagnostics.log').read_text(
+            encoding='utf-8').splitlines()]
+        keys = [r for r in rows if r.get('event') == 'key']
+        assert any(r.get('vk') == '0x5B' and r.get('injected') for r in keys)
+        assert [r for r in keys if r.get('kind') == 'other']
+        for r in keys:
+            if r.get('kind') == 'other':
+                assert 'vk' not in r and 'scan' not in r and 'key' not in r
+            else:
+                assert r['key'] in range(224, 232) or r['key'] in backend.passthrough_keys
+        assert len(keys) == 8  # LWin x4, Q x2, VK_PACKET x2; physical A and post-release input absent
+        text = json.dumps(rows, ensure_ascii=False)
+        assert '0x5BC6' not in text and '密' not in text and '0x51' not in text and '0x41' not in text
+    finally:
+        macro_log.configure(False)
+
+
+def _ctrl_mask_source(tmp_path, monkeypatch):
+    from mouseshare.input.windows import KeyHook, MouseHook, U
+
+    engine, backend, hook, raw, drain, cursor, messages = source(tmp_path, monkeypatch)
+    monkeypatch.setattr(U, 'CallNextHookEx', lambda *args: 0)
+    monkeypatch.setattr(U, 'MapVirtualKeyW', lambda vk, mode: {0x51: 0x10}.get(vk, 0))
+    monkeypatch.setattr(U, 'GetAsyncKeyState', lambda vk: 0)
+    hook(*cursor)
+    raw(8, 0)
+    drain()
+    engine.receive(dict(type='entered'))
+    assert engine.state == 'sending' and backend.captured
+    messages.clear()
+    backend.configure(forward_injected=True, passthrough_triggers=['LWin', 'RAlt'])
+
+    def key(vk, scan, flags, down):
+        value = KeyHook(vkCode=vk, scanCode=scan, flags=flags | (0 if down else 0x80), dwExtraInfo=0)
+        return backend.key_proc(0, 0x0100 if down else 0x0101, ctypes.addressof(value))
+
+    def click(flags=0):
+        down, up = MouseHook(flags=flags, dwExtraInfo=0), MouseHook(flags=flags, dwExtraInfo=0)
+        return (backend.mouse_proc(0, 0x0201, ctypes.addressof(down)),
+                backend.mouse_proc(0, 0x0202, ctypes.addressof(up)))
+
+    def sent():
+        drain()
+        out = [(m['key'], m['down']) for m in messages if m.get('type') == 'key']
+        messages.clear()
+        return out
+
+    return backend, key, click, sent
+
+
+def test_windows_ctrl_mask_release_reaches_a_while_physical_rctrl_is_down(tmp_path, monkeypatch):
+    backend, key, click, sent = _ctrl_mask_source(tmp_path, monkeypatch)
+    INJ, EXT = 0x10, 0x01
+    # 1. LWin held, AHK Ctrl mask reaches A; the user presses physical RCtrl meanwhile. The mask's
+    #    release must still reach A, or A keeps LCtrl down.
+    assert key(0x5B, 0x5B, EXT, True) == 0
+    assert key(0x11, 0x1D, INJ, True) == 0
+    assert key(0xA3, 0x1D, EXT, True) == 1
+    assert key(0x11, 0x1D, INJ, False) == 0
+    assert key(0xA3, 0x1D, EXT, False) == 1
+    assert key(0x5B, 0x5B, EXT, False) == 0
+    assert not backend._dual_delivered_ctrl
+    assert sent() == [(224, True), (228, True), (224, False), (228, False)]
+
+    # 2. Same for the mask sent right after the Win release.
+    assert key(0x5B, 0x5B, EXT, True) == 0
+    assert key(0x5B, 0x5B, EXT, False) == 0
+    assert key(0x11, 0x1D, INJ, True) == 0
+    assert key(0xA3, 0x1D, EXT, True) == 1
+    assert key(0x11, 0x1D, INJ, False) == 0
+    assert key(0xA3, 0x1D, EXT, False) == 1
+    assert not backend._dual_delivered_ctrl
+    assert sent() == [(224, True), (228, True), (224, False), (228, False)]
+
+
+def test_windows_mouse_click_closes_ctrl_mask_window(tmp_path, monkeypatch):
+    backend, key, click, sent = _ctrl_mask_source(tmp_path, monkeypatch)
+    INJ, EXT = 0x10, 0x01
+    # 1. A physical click after the Win release closes the mask window: a later Ctrl goes to B only.
+    assert key(0x5B, 0x5B, EXT, True) == 0
+    assert key(0x5B, 0x5B, EXT, False) == 0
+    assert click() == (1, 1)
+    assert key(0x11, 0x1D, INJ, True) == 1
+    assert key(0x11, 0x1D, INJ, False) == 1
+    assert sent() == [(224, True), (224, False)]
+
+    # 2. So does an injected click (a macro's mouse payload).
+    assert key(0x5B, 0x5B, EXT, True) == 0
+    assert key(0x5B, 0x5B, EXT, False) == 0
+    assert click(flags=1) == (1, 1)
+    assert key(0x11, 0x1D, INJ, True) == 1
+    assert key(0x11, 0x1D, INJ, False) == 1
+    assert sent() == [(224, True), (224, False)]
+    assert not backend.forwarded_keys and not backend._dual_delivered_ctrl
+
+    # 3. Without the click, the mask still reaches A.
+    assert key(0x5B, 0x5B, EXT, True) == 0
+    assert key(0x5B, 0x5B, EXT, False) == 0
+    assert key(0x11, 0x1D, INJ, True) == 0
+    assert key(0x11, 0x1D, INJ, False) == 0
+    assert sent() == [(224, True), (224, False)]

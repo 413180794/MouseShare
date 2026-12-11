@@ -32,7 +32,7 @@ class Settings:
             "game_mode": False, "auto_fullscreen": True,
             "game_processes": list(DEFAULT_PROCESSES), "game_catalog_version": CATALOG_VERSION,
             "peers": {}, "startup": False,
-            "forward_injected": False, "passthrough_triggers": [],
+            "forward_injected": False, "passthrough_triggers": [], "macro_diagnostics": False,
             "run_as_admin": False, "auto_check_updates": True,
             "language": "system",
         }

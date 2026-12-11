@@ -12,7 +12,12 @@ from mouseshare.app import MainWindow
 from mouseshare.config import Settings
 from mouseshare.engine import Engine
 from mouseshare.input.base import NullBackend
-from mouseshare.input.keymap import parse_passthrough_triggers, split_trigger_text
+from mouseshare.input.keymap import (
+    decode_windows_key,
+    is_altgr_fake_ctrl,
+    parse_passthrough_triggers,
+    split_trigger_text,
+)
 from mouseshare.protocol import valid_input
 from mouseshare.security import Identity
 from mouseshare.trigger_picker import KEYBOARD_KEYS, MOUSE_BUTTON_IDS
@@ -385,6 +390,559 @@ def test_trigger_picker_click_sync_old_config_collapsible_and_narrow_layout(tmp_
         picker.setFixedWidth(480)
         app.processEvents()
         assert picker.keyboard.width() >= picker.keyboard.minimumWidth()
+    finally:
+        window.shutdown()
+        window.close()
+        app.processEvents()
+
+
+def test_decode_windows_key_special_modifiers_altgr_and_zero_scan():
+    # AltGr synthetic Left Ctrl uses scanCode 0x21D (bit 0x200 set on 0x1D).
+    assert is_altgr_fake_ctrl(0xA2, 0x21D) is True
+    assert is_altgr_fake_ctrl(0xA2, 0xE21D) is True
+    assert is_altgr_fake_ctrl(0xA2, 0x1D) is False
+    assert is_altgr_fake_ctrl(0xA2, 0) is False
+    assert is_altgr_fake_ctrl(0xA3, 0x21D) is False
+
+    # Unambiguous special/modifier VKs decode reliably regardless of missing/stray EXT flag or scanCode.
+    cases = [
+        # LWin (227): standard ext, missing ext, zero scan, high-byte scan
+        (0x5B, 0x5B, 0x01, 227),
+        (0x5B, 0x5B, 0x00, 227),
+        (0x5B, 0x00, 0x10, 227),
+        (0x5B, 0x15B, 0x00, 227),
+        # RAlt (230): standard ext, missing ext, zero scan, high-byte scan
+        (0xA5, 0x38, 0x21, 230),
+        (0xA5, 0x38, 0x00, 230),
+        (0xA5, 0x00, 0x10, 230),
+        (0xA5, 0x138, 0x00, 230),
+        # RWin (231) & Menu (101) & PrintScreen (70)
+        (0x5C, 0x5C, 0x01, 231),
+        (0x5C, 0x00, 0x10, 231),
+        (0x5D, 0x5D, 0x01, 101),
+        (0x5D, 0x00, 0x10, 101),
+        (0x2C, 0x00, 0x10, 70),
+        # RCtrl (228) & LCtrl (224): stray EXT on LCtrl must not turn it into RCtrl
+        (0xA3, 0x1D, 0x01, 228),
+        (0xA3, 0x11D, 0x00, 228),
+        (0xA3, 0x00, 0x10, 228),
+        (0xA2, 0x1D, 0x11, 224),
+        (0xA2, 0x00, 0x11, 224),
+        # LAlt (226): stray EXT on LAlt must not turn it into RAlt
+        (0xA4, 0x38, 0x11, 226),
+        (0xA4, 0x00, 0x11, 226),
+        # LShift (225) & RShift (229): RShift with LLKHF_EXTENDED still maps to 229
+        (0xA0, 0x2A, 0x00, 225),
+        (0xA0, 0x00, 0x10, 225),
+        (0xA1, 0x36, 0x01, 229),
+        (0xA1, 0x36, 0x11, 229),
+        (0xA1, 0x00, 0x10, 229),
+        # Generic modifier VKs injected by macro tools (VK_SHIFT, VK_CONTROL, VK_MENU)
+        (0x10, 0x2A, 0x10, 225),
+        (0x10, 0x36, 0x11, 229),
+        (0x11, 0x00, 0x10, 224),
+        (0x11, 0x00, 0x11, 228),
+        (0x12, 0x00, 0x10, 226),
+        (0x12, 0x00, 0x11, 230),
+    ]
+    for vk, scan, flags, expected in cases:
+        assert decode_windows_key(vk, scan, flags) == expected
+
+    # KEYEVENTF_UNICODE text arrives as VK_PACKET with a UTF-16 unit in scanCode: never a key.
+    for ch in '东中文A1':
+        assert decode_windows_key(0xE7, ord(ch), 0x10) is None
+    # Ordinary keys decode exactly like main: scanCode plus LLKHF_EXTENDED, no byte truncation.
+    assert decode_windows_key(0x41, 0x1E, 0x00) == 4
+    assert decode_windows_key(0x0D, 0x1C, 0x01) == 88
+    assert decode_windows_key(0x41, 0x11E, 0x00) is None
+    assert decode_windows_key(0x41, 0x11E, 0x00, lambda vk, mode: 0x1E) == 4
+
+
+def test_passthrough_injected_suppresses_macro_modifier_release_restore_and_dangling_keys():
+    emitted = []
+    backend = NullBackend(lambda event: emitted.append(event) or True)
+    backend.configure(
+        forward_injected=True,
+        passthrough_triggers=['LWin', 'RAlt', 'RWin', 'Menu', 'RCtrl', 'LShift', 'RShift'],
+    )
+    backend.capture(True)
+
+    # 1. Macro triggered by LWin temporarily releases LWin, sends Q, then restores LWin.
+    assert backend.passthrough(dict(type='key', key=227, down=True))
+    assert backend.passthrough_injected(dict(type='key', key=227, down=False))
+    assert not backend.passthrough_injected(dict(type='key', key=20, down=True))
+    assert backend.forwarded_injected(dict(type='key', key=20, down=True))
+    assert backend.forwarded_injected(dict(type='key', key=20, down=False))
+    assert backend.passthrough_injected(dict(type='key', key=227, down=True))
+    assert backend.passthrough(dict(type='key', key=227, down=False))
+    assert emitted == [
+        dict(type='key', key=20, down=True, _injected=True),
+        dict(type='key', key=20, down=False, _injected=True),
+    ]
+    assert not backend.forwarded_keys and not backend.passthrough_suppressed_keys
+
+    # 2. Macro triggered by RAlt on AltGr layout releases/restores BOTH LCtrl (extra_active) and RAlt.
+    emitted.clear()
+    assert backend.passthrough(dict(type='key', key=230, down=True))
+    assert backend.passthrough_injected(dict(type='key', key=224, down=False), extra_active_keys=(224,))
+    assert backend.passthrough_injected(dict(type='key', key=230, down=False), extra_active_keys=(224,))
+    assert backend.forwarded_injected(dict(type='key', key=226, down=True))
+    assert backend.forwarded_injected(dict(type='key', key=20, down=True))
+    assert backend.forwarded_injected(dict(type='key', key=20, down=False))
+    assert backend.forwarded_injected(dict(type='key', key=226, down=False))
+    assert backend.passthrough_injected(dict(type='key', key=224, down=True), extra_active_keys=(224,))
+    assert backend.passthrough_injected(dict(type='key', key=230, down=True), extra_active_keys=(224,))
+    assert backend.passthrough(dict(type='key', key=230, down=False))
+    assert emitted == [
+        dict(type='key', key=226, down=True, _injected=True),
+        dict(type='key', key=20, down=True, _injected=True),
+        dict(type='key', key=20, down=False, _injected=True),
+        dict(type='key', key=226, down=False, _injected=True),
+    ]
+    assert not backend.forwarded_keys and not backend.passthrough_suppressed_keys
+
+    # 3. Macro intentionally sending LWin+D while LWin is held forwards cleanly without suppression.
+    emitted.clear()
+    assert backend.passthrough(dict(type='key', key=227, down=True))
+    assert not backend.passthrough_injected(dict(type='key', key=227, down=True))
+    assert backend.forwarded_injected(dict(type='key', key=227, down=True))
+    assert backend.forwarded_injected(dict(type='key', key=7, down=True))
+    assert backend.forwarded_injected(dict(type='key', key=7, down=False))
+    assert not backend.passthrough_injected(dict(type='key', key=227, down=False))
+    assert backend.forwarded_injected(dict(type='key', key=227, down=False))
+    assert backend.passthrough(dict(type='key', key=227, down=False))
+    assert emitted == [
+        dict(type='key', key=227, down=True, _injected=True),
+        dict(type='key', key=7, down=True, _injected=True),
+        dict(type='key', key=7, down=False, _injected=True),
+        dict(type='key', key=227, down=False, _injected=True),
+    ]
+
+    # 3b. Regression guard (Issue #3): macro releases LWin first, then intentionally presses Win+R ->
+    #     because no payload was forwarded yet, the injected LWin down is forwarded (B gets full Win+R).
+    emitted.clear()
+    assert backend.passthrough(dict(type='key', key=227, down=True))
+    assert backend.passthrough_injected(dict(type='key', key=227, down=False))
+    assert not backend.passthrough_injected(dict(type='key', key=227, down=True))
+    assert backend.forwarded_injected(dict(type='key', key=227, down=True))
+    assert backend.forwarded_injected(dict(type='key', key=21, down=True))
+    assert backend.forwarded_injected(dict(type='key', key=21, down=False))
+    assert not backend.passthrough_injected(dict(type='key', key=227, down=False))
+    assert backend.forwarded_injected(dict(type='key', key=227, down=False))
+    assert backend.passthrough(dict(type='key', key=227, down=False))
+    assert emitted == [
+        dict(type='key', key=227, down=True, _injected=True),
+        dict(type='key', key=21, down=True, _injected=True),
+        dict(type='key', key=21, down=False, _injected=True),
+        dict(type='key', key=227, down=False, _injected=True),
+    ]
+    assert not backend.forwarded_keys and not backend.passthrough_suppressed_keys
+
+    # 3c. Generic VK_MENU / VK_SHIFT release-restore with right-side triggers (Issue #2):
+    #     RAlt (230) held, macro releases/restores generic LAlt (226) around Q -> zero stuck LAlt on B!
+    emitted.clear()
+    assert backend.passthrough(dict(type='key', key=230, down=True))
+    assert backend.passthrough_injected(dict(type='key', key=226, down=False))
+    assert backend.forwarded_injected(dict(type='key', key=20, down=True))
+    assert backend.forwarded_injected(dict(type='key', key=20, down=False))
+    assert backend.passthrough_injected(dict(type='key', key=226, down=True))
+    assert backend.passthrough(dict(type='key', key=230, down=False))
+    assert emitted == [
+        dict(type='key', key=20, down=True, _injected=True),
+        dict(type='key', key=20, down=False, _injected=True),
+    ]
+    assert not backend.forwarded_keys
+
+    # Same for RShift (229) held + generic LShift (225) release-restore around mouse click payload.
+    emitted.clear()
+    assert backend.passthrough(dict(type='key', key=229, down=True))
+    assert backend.passthrough_injected(dict(type='key', key=225, down=False))
+    assert backend.forwarded_injected(dict(type='button', button=1, down=True))
+    assert backend.forwarded_injected(dict(type='button', button=1, down=False))
+    assert backend.passthrough_injected(dict(type='key', key=225, down=True))
+    assert backend.passthrough(dict(type='key', key=229, down=False))
+    assert emitted == [
+        dict(type='button', button=1, down=True, _injected=True),
+        dict(type='button', button=1, down=False, _injected=True),
+    ]
+    assert not backend.forwarded_keys
+
+    # 3d. RAlt trigger -> macro releases RAlt, sends LAlt+Q, restores RAlt -> B gets exact LAlt+Q!
+    emitted.clear()
+    assert backend.passthrough(dict(type='key', key=230, down=True))
+    assert backend.passthrough_injected(dict(type='key', key=230, down=False))
+    assert not backend.passthrough_injected(dict(type='key', key=226, down=True))
+    assert backend.forwarded_injected(dict(type='key', key=226, down=True))
+    assert backend.forwarded_injected(dict(type='key', key=20, down=True))
+    assert backend.forwarded_injected(dict(type='key', key=20, down=False))
+    assert not backend.passthrough_injected(dict(type='key', key=226, down=False))
+    assert backend.forwarded_injected(dict(type='key', key=226, down=False))
+    assert backend.passthrough_injected(dict(type='key', key=230, down=True))
+    assert backend.passthrough(dict(type='key', key=230, down=False))
+    assert emitted == [
+        dict(type='key', key=226, down=True, _injected=True),
+        dict(type='key', key=20, down=True, _injected=True),
+        dict(type='key', key=20, down=False, _injected=True),
+        dict(type='key', key=226, down=False, _injected=True),
+    ]
+    assert not backend.forwarded_keys and not backend.passthrough_suppressed_keys
+
+    # 3e. Blind post-release restore (Issue #6): user releases physical LWin before macro restores LWin.
+    #     The late press is held back (delivered nowhere) until a payload proves it was meant for B.
+    emitted.clear()
+    assert backend.passthrough(dict(type='key', key=227, down=True))
+    assert backend.passthrough_injected(dict(type='key', key=227, down=False)) == 'local'
+    assert backend.forwarded_injected(dict(type='key', key=20, down=True))
+    assert backend.forwarded_injected(dict(type='key', key=20, down=False))
+    assert backend.passthrough(dict(type='key', key=227, down=False))
+    assert backend.passthrough_injected(dict(type='key', key=227, down=True)) == 'drop'
+    assert emitted == [
+        dict(type='key', key=20, down=True, _injected=True),
+        dict(type='key', key=20, down=False, _injected=True),
+    ]
+    assert not backend.forwarded_keys and not backend.passthrough_suppressed_keys
+
+    # 4. Dangling injected modifier press (same family, e.g. LAlt while RAlt held) is auto-released
+    #    when the physical trigger key is released.
+    emitted.clear()
+    assert backend.passthrough(dict(type='key', key=230, down=True))
+    assert backend.forwarded_injected(dict(type='key', key=226, down=True))
+    assert backend.passthrough(dict(type='key', key=230, down=False))
+    assert emitted == [
+        dict(type='key', key=226, down=True, _injected=True),
+        dict(type='key', key=226, down=False, _injected=True),
+    ]
+    assert not backend.forwarded_keys
+
+    # 5. Default-off (forward_injected=False) never activates passthrough_injected.
+    backend.configure(forward_injected=False, passthrough_triggers=['LWin', 'RAlt'])
+    assert not backend.passthrough_injected(dict(type='key', key=227, down=False))
+
+
+def test_macro_modifier_routing_is_decided_by_event_order_without_timers():
+    emitted = []
+    backend = NullBackend(lambda event: emitted.append(event) or True)
+    backend.configure(forward_injected=True, passthrough_triggers=['LWin', 'RAlt'])
+    backend.capture(True)
+
+    def phys(key, down):
+        event = dict(type='key', key=key, down=down)
+        assert backend.passthrough(event) or backend.physical(event)
+
+    def inj(key, down):
+        event = dict(type='key', key=key, down=down)
+        route = backend.passthrough_injected(event)
+        if route:
+            return route
+        assert backend.forwarded_injected(event)
+        return 'peer'
+
+    def sent():
+        out = [(e['key'], e['down']) for e in emitted]
+        emitted.clear()
+        return out
+
+    # Late Win+D after the user let go of LWin: held back, then mirrored before D.
+    phys(227, True)
+    assert inj(227, False) == 'local'
+    assert inj(20, True) == inj(20, False) == 'peer'
+    phys(227, False)
+    assert inj(227, True) == 'drop'
+    assert inj(7, True) == inj(7, False) == 'peer'
+    assert inj(227, False) == 'peer'
+    assert sent() == [(20, True), (20, False), (227, True), (7, True), (7, False), (227, False)]
+
+    # Blind late restore: dropped together with its own release. A physical press ends the wait
+    # for a payload, yet the restore stays expected until LWin is pressed again.
+    phys(227, True)
+    assert inj(227, False) == 'local'
+    assert inj(20, True) == 'peer'
+    phys(227, False)
+    assert inj(227, True) == 'drop'
+    assert inj(227, False) == 'drop'
+    assert inj(227, True) == 'drop'
+    phys(21, True)
+    phys(21, False)
+    assert inj(20, False) == 'peer'
+    assert not backend.deferred_downs and backend.late_restore_keys == {227}
+    assert sent() == [(20, True), (21, True), (21, False), (20, False)]
+    phys(227, True)
+    assert not backend.late_restore_keys
+    phys(227, False)
+
+    # Intentional Win+R after the release, then a restore: no lone Win tap left on B.
+    phys(227, True)
+    assert inj(227, False) == 'local'
+    assert inj(227, True) == 'peer'
+    assert inj(21, True) == inj(21, False) == 'peer'
+    assert inj(227, False) == 'peer'
+    assert inj(227, True) == 'local'
+    phys(227, False)
+    assert sent() == [(227, True), (21, True), (21, False), (227, False)]
+
+    # Restore followed by a payload: Win is mirrored to B first; its release stays off A.
+    phys(227, True)
+    assert inj(227, False) == 'local'
+    assert inj(20, True) == inj(20, False) == 'peer'
+    assert inj(227, True) == 'local'
+    assert inj(7, True) == inj(7, False) == 'peer'
+    assert inj(227, False) == 'drop'
+    assert inj(227, True) == 'local'
+    phys(227, False)
+    assert sent() == [(20, True), (20, False), (227, True), (7, True), (7, False), (227, False)]
+
+    # RAlt trigger with LAlt+Tab after the payload, then the RAlt restore.
+    phys(230, True)
+    assert inj(230, False) == 'local'
+    assert inj(20, True) == inj(20, False) == 'peer'
+    assert inj(226, True) == 'drop'
+    assert inj(43, True) == inj(43, False) == 'peer'
+    assert inj(226, False) == 'drop'
+    assert inj(230, True) == 'local'
+    phys(230, False)
+    assert sent() == [(20, True), (20, False), (226, True), (43, True), (43, False), (226, False)]
+    assert not backend.forwarded_keys and not backend.mirrored_keys
+
+    # A late press held back when capture ends is forgotten.
+    phys(227, True)
+    assert inj(227, False) == 'local'
+    assert inj(20, True) == inj(20, False) == 'peer'
+    phys(227, False)
+    assert inj(227, True) == 'drop'
+    backend.capture(False)
+    assert not (backend.deferred_downs or backend.late_restore_keys or backend.pending_restores
+                or backend.mirrored_keys or backend.passthrough_suppressed_keys)
+
+
+def _macro_routing():
+    emitted = []
+    backend = NullBackend(lambda event: emitted.append(event) or True)
+    backend.configure(forward_injected=True, passthrough_triggers=['LWin', 'RAlt'])
+    backend.capture(True)
+
+    def phys(key, down):
+        event = dict(type='key', key=key, down=down)
+        assert backend.passthrough(event) or backend.physical(event)
+
+    def inj(key, down):
+        event = dict(type='key', key=key, down=down)
+        route = backend.passthrough_injected(event)
+        if route:
+            return route
+        assert backend.forwarded_injected(event)
+        return 'peer'
+
+    def sent():
+        out = [(e['key'], e['down']) for e in emitted]
+        emitted.clear()
+        return out
+
+    def clean():
+        return not (backend.forwarded_keys or backend.passthrough_suppressed_keys or backend.pending_restores
+                    or backend.settled_restores or backend.mirrored_keys or backend.deferred_downs)
+
+    return backend, phys, inj, sent, clean
+
+
+def test_macro_generic_vk_menu_combo_rearms_ralt_family():
+    """G-Mouse style for RAlt: VK_MENU release, Alt+Q, VK_MENU restore -> no lone or stuck LAlt on B."""
+    backend, phys, inj, sent, clean = _macro_routing()
+    phys(230, True)
+    assert inj(226, False) == 'local'
+    assert inj(226, True) == 'peer'
+    assert inj(20, True) == inj(20, False) == 'peer'
+    assert inj(226, False) == 'peer'
+    assert inj(226, True) == 'drop'
+    phys(230, False)
+    assert sent() == [(226, True), (20, True), (20, False), (226, False)]
+    assert clean() and not backend.late_restore_keys
+
+    # The user lets go of RAlt before the restore: LAlt must not stay held on B.
+    phys(230, True)
+    assert inj(226, False) == 'local'
+    assert inj(226, True) == 'peer'
+    assert inj(20, True) == inj(20, False) == 'peer'
+    assert inj(226, False) == 'peer'
+    phys(230, False)
+    assert inj(226, True) == 'drop'
+    assert sent() == [(226, True), (20, True), (20, False), (226, False)]
+    assert not backend.forwarded_keys
+
+
+def test_macro_mirrored_family_key_ends_with_trigger_release():
+    """A mirrored LAlt must not outlive RAlt and misroute the next macro's VK_MENU release."""
+    backend, phys, inj, sent, clean = _macro_routing()
+    phys(230, True)
+    assert inj(230, False) == 'local'
+    assert inj(20, True) == inj(20, False) == 'peer'
+    assert inj(226, True) == 'drop'
+    assert inj(43, True) == inj(43, False) == 'peer'
+    phys(230, False)
+    assert sent() == [(20, True), (20, False), (226, True), (43, True), (43, False), (226, False)]
+    assert not backend.mirrored_keys and not backend.forwarded_keys
+    phys(230, True)
+    assert inj(226, False) == 'local'
+    assert inj(20, True) == inj(20, False) == 'peer'
+    assert inj(226, True) == 'drop'
+    phys(230, False)
+    assert sent() == [(20, True), (20, False)]
+    assert clean()
+
+
+def test_macro_cross_side_restore_released_without_payload_keeps_original_release():
+    """RAlt release, payload, VK_MENU restore+release, user lets go, blind RAlt restore -> B clean."""
+    backend, phys, inj, sent, clean = _macro_routing()
+    phys(230, True)
+    assert inj(230, False) == 'local'
+    assert inj(20, True) == inj(20, False) == 'peer'
+    assert inj(226, True) == 'drop'
+    assert inj(226, False) == 'drop'
+    assert backend.passthrough_suppressed_keys == {230: {'payload_seen': True}}
+    phys(230, False)
+    assert inj(230, True) == 'drop'
+    assert sent() == [(20, True), (20, False)]
+    assert not backend.forwarded_keys
+
+
+def test_macro_restore_release_pair_without_payload_is_a_no_op():
+    """Macro loops (release, payload, restore, release, restore) never give B a lone Win."""
+    backend, phys, inj, sent, clean = _macro_routing()
+    phys(227, True)
+    assert inj(227, False) == 'local'
+    assert inj(20, True) == inj(20, False) == 'peer'
+    assert inj(227, True) == 'local'
+    assert inj(227, False) == 'local'
+    assert inj(227, True) == 'local'
+    phys(227, False)
+    assert sent() == [(20, True), (20, False)]
+    assert clean()
+
+    # Also when a physical press lands between the restore and its release.
+    phys(227, True)
+    assert inj(227, False) == 'local'
+    assert inj(20, True) == inj(20, False) == 'peer'
+    assert inj(227, True) == 'local'
+    phys(4, True)
+    phys(4, False)
+    assert inj(227, False) == 'local'
+    assert inj(227, True) == 'local'
+    assert inj(7, True) == inj(7, False) == 'peer'
+    phys(227, False)
+    assert sent() == [(20, True), (20, False), (4, True), (4, False), (227, True), (7, True), (7, False),
+                      (227, False)]
+    assert clean()
+
+
+def test_macro_slow_blind_restore_after_user_typing_stays_off_peer():
+    """The late restore is expected until the trigger is pressed again, whatever is typed meanwhile."""
+    backend, phys, inj, sent, clean = _macro_routing()
+    phys(227, True)
+    assert inj(227, False) == 'local'
+    assert inj(20, True) == inj(20, False) == 'peer'
+    phys(227, False)
+    phys(4, True)
+    phys(4, False)
+    assert inj(227, True) == 'drop'
+    assert sent() == [(20, True), (20, False), (4, True), (4, False)]
+    assert not backend.forwarded_keys
+    # A later payload after more user input does not pick up that Win.
+    phys(5, True)
+    phys(5, False)
+    assert inj(20, True) == inj(20, False) == 'peer'
+    assert sent() == [(5, True), (5, False), (20, True), (20, False)]
+    # A later macro's Win+D still reaches B whole; a new LWin press ends the expectation.
+    assert inj(227, True) == 'drop'
+    assert inj(7, True) == inj(7, False) == 'peer'
+    assert inj(227, False) == 'peer'
+    assert sent() == [(227, True), (7, True), (7, False), (227, False)]
+    phys(227, True)
+    phys(227, False)
+    assert clean() and not backend.late_restore_keys
+
+
+def test_macro_diagnostics_log_default_off_ui_toggle_and_rotation(tmp_path):
+    import json
+    from mouseshare.macro_log import MacroDiagLog, macro_log
+
+    # Dedicated logger instance: disabled by default, writes nothing.
+    log = MacroDiagLog(capacity=16, file_limit=300)
+    log.record('key', vk='0x5B', scan='0x5B', flags='0x01')
+    log.flush()
+    assert not (tmp_path / 'macro-diagnostics.log').exists()
+
+    # Enabling writes JSONL records with vk/scan/flags and rotates on file_limit.
+    log.configure(True, tmp_path, forward_injected=True, passthrough_triggers=['LWin', 'RAlt'])
+    for i in range(6):
+        log.record('key', action='passthrough', vk='0x5B', scan='0x5B', flags='0x01', seq=i)
+    log.flush()
+    log_path = tmp_path / 'macro-diagnostics.log'
+    assert log_path.exists()
+    lines = [json.loads(line) for line in log_path.read_text(encoding='utf-8').splitlines()]
+    assert lines[0]['event'] == 'diag_start'
+    assert lines[0]['passthrough_triggers'] == ['LWin', 'RAlt']
+    assert any(row.get('vk') == '0x5B' and row.get('scan') == '0x5B' and row.get('flags') == '0x01' for row in lines)
+
+    # Trigger rotation when exceeding file_limit.
+    for i in range(6):
+        log.record('key', action='forwarded_injected', vk='0x51', scan='0x10', flags='0x10', seq=i)
+    log.flush()
+    assert (tmp_path / 'macro-diagnostics.previous.log').exists()
+    log.configure(False)
+    assert log.enabled is False
+
+    # Settings & UI persistence: default off, toggle on/off syncs backend & singleton macro_log.
+    app = QApplication.instance() or QApplication([])
+    apply_theme(app)
+    ui_dir = tmp_path / 'ui'
+    settings = Settings(ui_dir)
+    assert settings.get('macro_diagnostics') is False
+    window = MainWindow(settings, Identity(ui_dir), demo=True)
+    try:
+        assert window.macro_diagnostics.isChecked() is False
+        assert window.backend.macro_diagnostics is False
+        window.macro_diagnostics.setChecked(True)
+        window.save_settings()
+        assert Settings(ui_dir).get('macro_diagnostics') is True
+        assert window.backend.macro_diagnostics is True
+        assert macro_log.enabled is True
+        macro_log.flush()
+        assert (ui_dir / 'macro-diagnostics.log').exists()
+
+        window.macro_diagnostics.setChecked(False)
+        window.save_settings()
+        assert Settings(ui_dir).get('macro_diagnostics') is False
+        assert window.backend.macro_diagnostics is False
+        assert macro_log.enabled is False
+    finally:
+        macro_log.configure(False)
+        window.shutdown()
+        window.close()
+        app.processEvents()
+
+
+def test_trigger_picker_bottom_row_and_shift_special_keys_persist_exact_hid_codes(tmp_path):
+    app = QApplication.instance() or QApplication([])
+    apply_theme(app)
+    settings = Settings(tmp_path)
+    settings.set(language='zh_CN', forward_injected=True)
+    window = MainWindow(settings, Identity(tmp_path), demo=True)
+    try:
+        picker = window.trigger_picker
+        picker.set_controls_enabled(True)
+        window.stack.setCurrentIndex(1)
+        window.resize(1060, 820)
+        window.show()
+        app.processEvents()
+
+        special = ['LWin', 'RAlt', 'RWin', 'Menu', 'RCtrl', 'LShift', 'RShift']
+        for name in special:
+            rect = picker.keyboard.key_rect(name)
+            assert rect is not None
+            QTest.mouseClick(picker.keyboard, Qt.MouseButton.LeftButton, pos=rect.center().toPoint())
+        assert picker.triggers() == special
+        window.save_settings()
+        assert Settings(tmp_path).get('passthrough_triggers') == special
+        assert window.backend.passthrough_keys == frozenset({227, 230, 231, 101, 228, 225, 229})
     finally:
         window.shutdown()
         window.close()
