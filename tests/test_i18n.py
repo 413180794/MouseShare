@@ -118,7 +118,7 @@ def test_all_pages_english_and_user_names_stay_literal(english_window, app):
     assert language() == 'en'
     assert window.nav_group.button(1).text() == 'Preferences'
     assert window.device_name.text() == '中文设备 Preferences.txt'
-    for index in range(5):
+    for index in range(window.stack.count()):
         window.stack.setCurrentIndex(index)
         window.resize(940, 720)
         window.show()

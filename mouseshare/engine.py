@@ -7,8 +7,41 @@ import uuid
 from .pointer_trace import trace
 from .i18n import tr
 from .displays import crossing, native, normalized, project
+from .input.keymap import classify_text_unit
 from .protocol import OPPOSITE
 from .topology import layout_key, neighbor, validate_layout
+
+_OS_LABEL = {'Darwin': 'macOS', 'Windows': 'Windows', 'Linux': 'Linux'}
+
+# Fixed bound from the cancel, on the monotonic clock. Later swallowed units,
+# a resumed share, and another overflow in the same input epoch must not move
+# it. The notice is not the block: it names the reason and this one-second
+# limit, stores no code units, and showing or clearing it does not change
+# _text_guard_until.
+#
+# Windows reports macro text, touch keyboards and dictation with the same
+# injected VK_PACKET flags, so they cannot be told apart. Dictation can be
+# dropped for at most 1.000s after the cancel. Entering a share again at
+# +0.300s leaves 0.700s, and does not start another second. A new physical
+# key-down or mouse-button-down ends the block immediately; auto-repeat of a
+# key already held does not. At the deadline, injected text is delivered at
+# once. Ordinary VK injection is never swallowed. If one key-up is lost, only
+# the next down of that same key fails to end the block, and only until the
+# original deadline.
+TEXT_CANCEL_GUARD_S = 1.0
+
+_TEXT_CANCEL_VOICE = '这 1 秒内的语音听写也无法区分，会被一并丢掉；重新共享不另计时。'
+
+_TEXT_CANCEL_NOTICE = {
+    'queue': '输入队列已满，本次文本转发已取消。仍在输入的宏文本不会进入本机，也没有发到对端。' + _TEXT_CANCEL_VOICE,
+    'pending': '等待进入对端时输入过多，本次文本转发已取消。仍在输入的宏文本不会进入本机，也没有发到对端。' + _TEXT_CANCEL_VOICE,
+    'timeout': '进入对端超时，本次文本转发已取消。仍在输入的宏文本不会进入本机，也没有发到对端。' + _TEXT_CANCEL_VOICE,
+    'send': '发送失败，本次文本转发已取消。仍在输入的宏文本不会进入本机，也没有发到对端。' + _TEXT_CANCEL_VOICE,
+    'disconnect': '连接已断开，本次文本转发已取消。仍在输入的宏文本不会进入本机，也没有发到对端。' + _TEXT_CANCEL_VOICE,
+    'focus': '前台或屏幕已切换，本次文本转发已取消。仍在输入的宏文本不会进入本机，也没有发到对端。' + _TEXT_CANCEL_VOICE,
+    'system': '系统暂停了共享，本次文本转发已取消。仍在输入的宏文本不会进入本机，也没有发到对端。' + _TEXT_CANCEL_VOICE,
+    'panic': '共享已停止，本次文本转发已取消。仍在输入的宏文本不会进入本机，也没有发到对端。' + _TEXT_CANCEL_VOICE,
+}
 
 
 def at_edge(side, x, y, bounds, margin=2):
@@ -67,6 +100,23 @@ class Engine:
         self.ignored_edge_requests = 0
         self.handoff_durations = collections.deque(maxlen=64)
         self.pending_moves_discarded = 0
+        self.text_notice = ''
+        self.text_unsupported_dropped = 0
+        self.text_rejected = 0
+        self.text_overflow_dropped = 0
+        self.text_overflow_hold = False
+        self._text_notice_key = None
+        self._text_notice_kind = None
+        self._text_guard_until = 0.0
+        self._text_guard_reason = ''
+        self._text_guard_epoch = None
+        self._text_lock = threading.Lock()
+        self._text_high = None
+        self._text_high_key = None
+        self._text_cancel_low = False
+        self._text_swallow_up = False
+        self._remote_high = None
+        self._remote_key = None
         self.health_transitions = collections.deque(maxlen=32)
         self.events = collections.deque()
         self.condition = threading.Condition()
@@ -91,6 +141,10 @@ class Engine:
                 return False
             if len(self.events) > 2048:
                 self.events.clear()
+                # Any overflow while a macro is being shared can leave a text tail.
+                # The guard is armed here, on the hook thread, before the panic runs.
+                if self._sharing_injected_macro():
+                    self.arm_text_cancel_guard('queue')
                 self.events.append({'type': 'command', 'action': 'panic'})
                 self.condition.notify()
                 return False
@@ -149,7 +203,7 @@ class Engine:
             except Exception as exc:
                 self.error = tr('共享已安全停止（{p0}），请重新检查权限', p0=type(exc).__name__)
                 self.paused = True
-                self.release(True)
+                self.release(True, text_cancel='panic')
                 self.status()
 
     def send(self, message):
@@ -160,7 +214,7 @@ class Engine:
         if self.session and self.session.send(message):
             return True
         if self.state != 'local':
-            self.release(True)
+            self.release(True, text_cancel='send' if self.state in {'sending', 'pending'} else None)
         return False
 
     def announce(self):
@@ -174,8 +228,282 @@ class Engine:
             if session is not exclude and supports(session, feature):
                 session.send(message)
 
-    def release(self, tell_peer=True, *, return_edge=None, return_ratio=None, return_point=None):
+    def text_forward_supported(self):
+        """Whether the current share can accept a text unit. None when text is not being forwarded."""
+        if self.state not in {'sending', 'pending'} or self.session is None:
+            return None
+        return supports(self.session, 'text-input-v1')
+
+    def _injected_forwarding_enabled(self):
+        backend = self.backend
+        if backend is not None and backend.forward_injected:
+            return True
+        return bool(self.settings.get('forward_injected', False))
+
+    def _sharing_injected_macro(self):
+        return self.state in {'sending', 'pending'} and self._injected_forwarding_enabled()
+
+    def arm_text_cancel_guard(self, reason):
+        """Hold the in-flight macro's injected text until a fixed monotonic deadline.
+
+        A later unit does not move the deadline. A second cancel while the guard
+        is already live does not extend it. Returns 'new', 'kept', or 'skip'.
+        The notice and the diagnostic name the reason only. They do not store text.
+        """
+        if reason not in _TEXT_CANCEL_NOTICE:
+            reason = 'panic'
+        if not self._injected_forwarding_enabled():
+            return 'skip'
+        if not self._sharing_injected_macro() and not self.text_overflow_hold:
+            return 'skip'
+        with self._text_lock:
+            now = self.clock()
+            if self.text_overflow_hold and now < self._text_guard_until:
+                return 'kept'
+            # release() bumps input_epoch after arming, so the next share can
+            # open its own window. A stall that never reaches release keeps
+            # this epoch, and a later overflow must not add another second.
+            if self._text_guard_epoch == self.input_epoch:
+                if self.text_overflow_hold and now >= self._text_guard_until:
+                    self.text_overflow_hold = False
+                    self._clear_cancel_notice_locked()
+                return 'kept'
+            self.text_overflow_hold = True
+            self._text_guard_until = now + TEXT_CANCEL_GUARD_S
+            self._text_guard_reason = reason
+            self._text_guard_epoch = self.input_epoch
+            self._text_high = None
+            self._text_high_key = None
+            self._text_cancel_low = False
+            self._text_swallow_up = False
+            self._text_notice_kind = 'cancel'
+            self.text_notice = tr(_TEXT_CANCEL_NOTICE[reason])
+        self._record_text_cancel(reason)
+        self.auxiliary(dict(type='text_cancelled', reason=reason))
+        return 'new'
+
+    def _record_text_cancel(self, reason):
+        from .macro_log import macro_log
+        # One line per cancel. The hook must not log each swallowed unit.
+        macro_log.record('key', action='dropped_text_cancelled', reason=reason)
+
+    def _clear_cancel_notice_locked(self):
+        if self._text_notice_kind == 'cancel':
+            self.text_notice = ''
+            self._text_notice_kind = None
+            self._text_guard_reason = ''
+
+    def _guard_live_locked(self):
+        if not self.text_overflow_hold:
+            return False
+        if not self._injected_forwarding_enabled():
+            self.text_overflow_hold = False
+            self._text_guard_until = 0.0
+            self._clear_cancel_notice_locked()
+            return False
+        if self.clock() >= self._text_guard_until:
+            self.text_overflow_hold = False
+            self._text_guard_until = 0.0
+            self._clear_cancel_notice_locked()
+            return False
+        return True
+
+    def swallow_cancelled_text(self, action, unit=None):
+        """Drop one injected text event from the cancelled macro. Do not extend the deadline."""
+        with self._text_lock:
+            if not self._guard_live_locked():
+                return False
+            if action == 'text':
+                self.text_overflow_dropped += 1
+                # A high half swallowed now must take its low half with it, even
+                # when the deadline falls between the two hook events. The unit
+                # itself is not stored. A following scalar or low consumes it.
+                kind = classify_text_unit(unit)
+                if kind == 'high':
+                    self._text_cancel_low = True
+                elif kind in {'low', 'scalar', 'illegal'}:
+                    self._text_cancel_low = False
+            return True
+
+    def end_local_text_hold(self):
+        """A physical press arrived, so stop cancelling injected text.
+
+        Key and button releases do not call this. The trigger key coming up
+        must not let the rest of the macro through.
+        """
+        with self._text_lock:
+            self.text_overflow_hold = False
+            self._text_guard_until = 0.0
+            self._text_cancel_low = False
+            self._text_swallow_up = False
+            self._clear_cancel_notice_locked()
+
+    def expire_text_cancel_guard(self):
+        with self._text_lock:
+            if self.text_overflow_hold:
+                self._guard_live_locked()
+
+    def note_text_overflow_unit(self):
+        """Count one cancelled code unit. The unit itself is not stored."""
+        self.swallow_cancelled_text('text')
+
+    def take_cancelled_low(self, unit):
+        """Swallow the low surrogate of a character this session already cancelled.
+
+        A different text unit ends the hold. Local typing is not left blocked.
+        """
+        with self._text_lock:
+            if not self._text_cancel_low:
+                return None
+            if classify_text_unit(unit) == 'low':
+                self._text_cancel_low = False
+                self._text_swallow_up = True
+                self.text_rejected += 1
+                return 'drop'
+            self._text_cancel_low = False
+            return None
+
+    def take_cancelled_up(self):
+        with self._text_lock:
+            if not self._text_swallow_up:
+                return None
+            self._text_swallow_up = False
+            return 'drop'
+
+    def _abandon_outgoing_text(self, arm_low):
+        high = self._text_high
+        self._text_high = None
+        self._text_high_key = None
+        if arm_low and high is not None:
+            self._text_cancel_low = True
+            self._text_swallow_up = False
+            self.text_rejected += 1
+
+    def _clear_incoming_text(self):
+        self._remote_high = None
+        self._remote_key = None
+
+    def _unsupported_text_message(self):
+        count = self.text_unsupported_dropped
+        peer_os = getattr(self.session, 'peer_os', '') if self.session else ''
+        label = _OS_LABEL.get(peer_os, '')
+        if label and label != 'Windows':
+            return tr(
+                '对端是 {p0}，该平台不接收 Unicode 文本。本次共享已丢弃 {p1} 个码元，这些字符没有发到对端。',
+                p0=label, p1=count)
+        if label == 'Windows':
+            return tr(
+                '对端是 Windows，但这一版本没有 Unicode 文本转发。本次共享已丢弃 {p0} 个码元，这些字符没有发到对端。',
+                p0=count)
+        return tr(
+            '对端没有声明平台，也没有 Unicode 文本转发。本次共享已丢弃 {p0} 个码元，这些字符没有发到对端。',
+            p0=count)
+
+    def _note_unsupported_text(self):
+        self.text_unsupported_dropped += 1
+        key = (self.flow, peer_id(self.session))
+        first = key != self._text_notice_key
+        self._text_notice_key = key
+        self._text_notice_kind = 'unsupported'
+        self.text_notice = self._unsupported_text_message()
+        if first:
+            peer_os = getattr(self.session, 'peer_os', '') if self.session else ''
+            if peer_os not in _OS_LABEL:
+                peer_os = ''
+            self.auxiliary(dict(type='text_unsupported', count=self.text_unsupported_dropped, peer_os=peer_os))
+
+    def _cancel_text_overflow(self, units):
+        self.text_overflow_dropped += units
+        self.arm_text_cancel_guard('pending')
+        self.release(True)
+
+    def _emit_text_units(self, units):
+        if self.state == 'pending':
+            if len(self.pending_events) + len(units) > 256:
+                self._cancel_text_overflow(len(units))
+                return
+            for unit in units:
+                self.input_revision += 1
+                self.pending_events.append({'type': 'text', 'unit': unit})
+            return
+        for unit in units:
+            self.input_revision += 1
+            if not self.send({'type': 'text', 'unit': unit}):
+                return
+
+    def _forward_text(self, event):
+        unit = event.get('unit')
+        kind = classify_text_unit(unit)
+        if kind == 'invalid':
+            return
+        if not supports(self.session, 'text-input-v1'):
+            self._note_unsupported_text()
+            return
+        session_key = (self.flow, peer_id(self.session))
+        if kind == 'high':
+            if self._text_high is not None:
+                self.text_rejected += 1
+            self._text_high = unit
+            self._text_high_key = session_key
+            return
+        if kind == 'low':
+            high, held = self._text_high, self._text_high_key
+            self._text_high = None
+            self._text_high_key = None
+            if high is None or held != session_key:
+                self.text_rejected += 1
+                return
+            self._emit_text_units((high, unit))
+            return
+        if self._text_high is not None:
+            self._text_high = None
+            self._text_high_key = None
+            self.text_rejected += 1
+        if kind == 'illegal':
+            self.text_rejected += 1
+            return
+        self._emit_text_units((unit,))
+
+    def _incoming_text_units(self, unit, session):
+        kind = classify_text_unit(unit)
+        key = (self.flow, peer_id(session))
+        if kind == 'high':
+            if self._remote_high is not None:
+                self.text_rejected += 1
+            self._remote_high = unit
+            self._remote_key = key
+            return ()
+        if kind == 'low':
+            high, held = self._remote_high, self._remote_key
+            self._remote_high = None
+            self._remote_key = None
+            if high is None or held != key or session is not self.session:
+                self.text_rejected += 1
+                return ()
+            return (high, unit)
+        if self._remote_high is not None:
+            self._remote_high = None
+            self._remote_key = None
+            self.text_rejected += 1
+        if kind != 'scalar':
+            if kind == 'illegal':
+                self.text_rejected += 1
+            return ()
+        return (unit,)
+
+    def release(self, tell_peer=True, *, return_edge=None, return_ratio=None, return_point=None, text_cancel=None):
         prior, flow = self.state, self.flow
+        armed = 'skip'
+        if text_cancel and prior in {'sending', 'pending'}:
+            armed = self.arm_text_cancel_guard(text_cancel)
+        if armed == 'skip' and self._text_notice_kind == 'unsupported':
+            # The share is over. Do not leave its drop notice on screen.
+            self.text_notice = ''
+            self._text_notice_kind = None
+            self._text_notice_key = None
+        with self._text_lock:
+            self._abandon_outgoing_text(True)
+            self._clear_incoming_text()
         targets = list(self.participants.values()) if self.controller else []
         if self.session and self.session not in targets:
             targets.append(self.session)
@@ -219,7 +547,8 @@ class Engine:
         if session and (peer_id(session) not in value['nodes'] or layout_key(value) <= layout_key(
                 self.settings.get('desktop_layout', {}))):
             return
-        self.release(True)
+        sharing = self.state in {'sending', 'pending'}
+        self.release(True, text_cancel='focus' if sharing else None)
         self.settings.set(desktop_layout=value)
         self.broadcast(dict(type='layout', layout=value), 'layout-v1', exclude=session)
         self.auxiliary(dict(type='layout_applied', layout=value))
@@ -244,7 +573,7 @@ class Engine:
             session = event['session']
             key = peer_id(session)
             if self.session is session or self.participants.get(key) is session:
-                self.release(True)
+                self.release(True, text_cancel='disconnect' if self.state in {'sending', 'pending'} else None)
             if self.sessions.get(key) is session:
                 self.sessions.pop(key, None)
                 self.availability.pop(key, None)
@@ -314,7 +643,8 @@ class Engine:
         kind = event['type']
         if ((kind in {'move', 'scroll'} and (event.get('dx') or event.get('dy')))
                 or kind == 'button' and event.get('down')
-                or kind == 'key' and event.get('down') and event.get('key', 0) < 224):
+                or kind == 'key' and event.get('down') and event.get('key', 0) < 224
+                or kind == 'text'):
             self.activity_counter += 1
 
     def edge_candidates(self, position, bounds):
@@ -352,6 +682,8 @@ class Engine:
         if kind == 'key' and self.state in {'receiving', 'standby'}:
             trace.record('local_key', down=event['down'], state=self.state)
         if self.state in {'receiving', 'standby'}:
+            if kind == 'text':
+                return
             if kind == 'key' and self.state == 'receiving' and not self.backend.local_keyboard_reclaims:
                 if event['down']:
                     self.receiving_local_keydowns += 1
@@ -369,6 +701,12 @@ class Engine:
             # A fresh local move can cross immediately, even at the same edge.
             return
         if self.state in {'sending', 'pending'}:
+            if kind == 'text':
+                unit = event.get('unit')
+                if self.swallow_cancelled_text('text', unit) or self.take_cancelled_low(unit) == 'drop':
+                    return
+                self._forward_text(event)
+                return
             message = {k: v for k, v in event.items() if k not in {'x', 'y'} and not k.startswith('_')}
             if kind in {'key', 'button'}:
                 self.input_revision += 1
@@ -383,7 +721,7 @@ class Engine:
                     self.pending_moves_discarded += 1
                     return
                 if len(self.pending_events) >= 256:
-                    self.release(True)
+                    self.release(True, text_cancel='pending')
                 else:
                     self.pending_events.append(message)
             else:
@@ -423,6 +761,25 @@ class Engine:
             self.edge_target = None
 
     def begin(self, session, side, ratio, *, keep_capture=False, point=None):
+        with self._text_lock:
+            held = self._text_high is not None
+            # Injected text has no session id, so a resumed share cannot tell the
+            # old tail from dictation. Keep only the time still left. Do not start
+            # another second, and do not clear a low half that is still missing.
+            guard_live = (self.text_overflow_hold and self.clock() < self._text_guard_until
+                          and self._injected_forwarding_enabled())
+            self._abandon_outgoing_text(True)
+            if not held and not guard_live:
+                self._text_cancel_low = False
+                self._text_swallow_up = False
+            if not guard_live:
+                self.text_overflow_hold = False
+                self._text_guard_until = 0.0
+                self._text_guard_reason = ''
+                self._text_notice_kind = None
+                self.text_notice = ''
+        self.text_unsupported_dropped = 0
+        self._text_notice_key = None
         self.handoff_attempts += 1
         self.input_revision += 1
         if not keep_capture:
@@ -453,6 +810,7 @@ class Engine:
     def tick(self):
         now = self.clock()
         self.last_tick = now
+        self.expire_text_cancel_guard()
         if self.state == 'receiving' and self.remote_position != self.posted_position and now >= self.typing_until:
             self.post_remote_position()
         if now-self.last_auto > 0.5:
@@ -462,14 +820,14 @@ class Engine:
             screen = self.backend.screen_info()
             if screen != self.last_screen:
                 if self.last_screen is not None:
-                    self.release(True)
+                    self.release(True, text_cancel='focus')
                 self.last_screen = screen
                 self.broadcast(dict(type='screen', screen=screen), 'monitors-v1')
                 self.auxiliary(dict(type='screens_changed'))
             blocked = not self.backend.desktop_active()
             if blocked != self.system_blocked:
                 self.system_blocked = blocked
-                self.release(True)
+                self.release(True, text_cancel='system')
                 self.announce()
             elevated, elevated_exe = self.backend.foreground_elevated()
             self.elevated_foreground = (elevated_exe or tr('管理员窗口')) if elevated else ''
@@ -481,11 +839,11 @@ class Engine:
                 before = self.game
                 self.auto_reason = reason
                 if before != self.game:
-                    self.release(True)
+                    self.release(True, text_cancel='focus')
                     self.announce()
         if self.state == 'pending' and now-self.pending_since > 1.5:
             self.handoff_timeouts += 1
-            self.release(True)
+            self.release(True, text_cancel='timeout')
         self.status()
 
     def health(self):
@@ -515,7 +873,10 @@ class Engine:
                     edge_pressure_moves=getattr(self.backend, 'edge_pressure_moves', 0),
                     stationary_hook_moves=getattr(self.backend, 'stationary_hook_moves', 0),
                     recovered_releases=self.backend.recovered_releases,
-                    tap_interruptions=getattr(self.backend, 'tap_interruptions', 0))
+                    tap_interruptions=getattr(self.backend, 'tap_interruptions', 0),
+                    text_unsupported_dropped=self.text_unsupported_dropped,
+                    text_rejected=self.text_rejected,
+                    text_overflow_dropped=self.text_overflow_dropped)
 
     def flow_matches(self, message, session):
         return not supports(session, 'multi-v1') or bool(self.flow and message.get('flow') == self.flow)
@@ -530,7 +891,8 @@ class Engine:
             screen = validate_screen(message.get('screen'))
             if screen and screen != getattr(session, 'peer_screen', {}):
                 if self.state != 'local':
-                    self.release(True)
+                    sharing = self.state in {'sending', 'pending'}
+                    self.release(True, text_cancel='focus' if sharing else None)
                 session.peer_screen = screen
                 self.auxiliary(dict(type='screens_changed'))
             return
@@ -540,7 +902,7 @@ class Engine:
             if session is self.session:
                 self.peer_available = kind == 'available'
             if kind == 'blocked' and (session is self.session or self.participants.get(key) is session):
-                self.release(True)
+                self.release(True, text_cancel='disconnect' if self.state in {'sending', 'pending'} else None)
             return
         if kind == 'paste_ready':
             self.paste_ready[key] = message['ready']
@@ -561,11 +923,12 @@ class Engine:
                     reply['flow'] = message['flow']
                 session.send(reply)
                 if session is self.session and self.state == 'pending' and not self.flow:
-                    self.release(True)
+                    self.release(True, text_cancel='send')
                 return
             if supports(session, 'multi-v1') and not message.get('flow'):
                 return
             self.session, self.flow = session, message.get('flow') if supports(session, 'multi-v1') else None
+            self._clear_incoming_text()
             self.peer_available = self.availability.get(key, False)
             self.controller = False
             self.incoming_edge = OPPOSITE[message['edge']]
@@ -610,6 +973,7 @@ class Engine:
                 ratio = mapped[1] if mapped and mapped[0] == self.local_id else self.handoff_ratio
             self.release(self.controller, return_ratio=ratio)
         elif kind == 'standby' and self.state == 'receiving':
+            self._clear_incoming_text()
             self.backend.release_all()
             self.state = 'standby'
             self.backend.cursor_hidden(True)
@@ -636,6 +1000,9 @@ class Engine:
                 if self.settings.get('swap_ctrl_meta', False):
                     code = {224: 227, 227: 224, 228: 231, 231: 228}.get(code, code)
                 self.backend.key(code, message['down'])
+            elif kind == 'text':
+                for unit in self._incoming_text_units(message.get('unit'), session):
+                    self.backend.text_unit(unit)
             elif kind == 'button':
                 if self.remote_position != self.posted_position:
                     self.post_remote_position()
@@ -738,7 +1105,8 @@ class Engine:
                      connected=bool(self.session), peer_name=self.session.peer_name if self.session else '',
                      peer_available=self.peer_available, ready=bool(self.backend and self.backend.ready()),
                      error=self.error or (self.backend.error if self.backend else ''), active_peer=peer_id(self.session),
-                     peers=len(self.sessions), native_paste_ready=self.paste_ready.get(peer_id(self.session), False))
+                     peers=len(self.sessions), native_paste_ready=self.paste_ready.get(peer_id(self.session), False),
+                     text_notice=self.text_notice, text_unsupported_dropped=self.text_unsupported_dropped)
         if state != self.last_status:
             if self.last_status is None or state['state'] != self.last_status['state']:
                 trace.record('state', state=self.state, captured=self.backend.captured)

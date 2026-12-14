@@ -491,7 +491,7 @@ def test_mac_recovers_missed_releases_and_preserves_actual_held_input(monkeypatc
     backend.reconcile_physical()
     assert backend.keys == {225} and backend.buttons == {2}
     assert not backend.hotkey_keys and backend.recovered_releases == 2
-    assert events == [dict(type='button', button=1, down=False)]
+    assert events == [dict(type='button', button=1, down=False, _synthetic=True)]
     backend.reconcile_physical()
     assert backend.keys == {225} and backend.buttons == {2} and backend.recovered_releases == 2
 
@@ -646,3 +646,21 @@ def test_mac_click_uses_ordered_remote_target_before_windowserver_catches_up(tmp
     for event in events[-2:]:
         point = NSEvent.eventWithCGEvent_(event).locationInWindow()
         assert (point.x, NSScreen.screens()[0].frame().size.height-point.y) == pytest.approx(engine.remote_position)
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="Quartz click source")
+def test_mac_macro_selection_requires_hardware_and_no_modifiers(monkeypatch):
+    from mouseshare.input.macos import MacBackend, Q
+
+    events = []
+    backend = MacBackend(events.append)
+    monkeypatch.setattr(Q, "CGEventGetIntegerValueField", lambda event, field: event.get(field, 0))
+    for state in (Q.kCGEventSourceStateHIDSystemState, Q.kCGEventSourceStateCombinedSessionState):
+        for kind in (Q.kCGEventLeftMouseDown, Q.kCGEventLeftMouseUp):
+            event = {Q.kCGEventSourceStateID: state}
+            backend.callback(None, kind, event, None)
+    assert [bool(event.get("_synthetic")) for event in events] == [False, False, True, True]
+    monkeypatch.setattr(Q, "CGEventSourceFlagsState", lambda state: Q.kCGEventFlagMaskControl)
+    assert backend.macro_modifiers_held()
+    monkeypatch.setattr(Q, "CGEventSourceFlagsState", lambda state: 0)
+    assert not backend.macro_modifiers_held()

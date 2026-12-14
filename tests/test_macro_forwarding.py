@@ -947,3 +947,96 @@ def test_trigger_picker_bottom_row_and_shift_special_keys_persist_exact_hid_code
         window.shutdown()
         window.close()
         app.processEvents()
+
+
+def test_unicode_macro_text_is_forwarded_not_swallowed(tmp_path):
+    """VK_PACKET is not a HID key. A capable Windows peer must still receive the text."""
+    assert valid_input({"type": "text", "unit": 32})
+    assert valid_input({"type": "text", "unit": 0})
+    assert valid_input({"type": "text", "unit": 0xFFFF, "flow": "ab" * 16})
+    assert not valid_input({"type": "text", "unit": True})
+    assert not valid_input({"type": "text", "unit": -1})
+    assert not valid_input({"type": "text", "unit": 0x10000})
+    assert not valid_input({"type": "text"})
+    assert not valid_input({"type": "text", "unit": 32, "text": "hidden"})
+
+    settings = Settings(tmp_path)
+    settings.set(forward_injected=True)
+    engine = Engine(settings, clock=lambda: 100.0)
+    recorded = []
+
+    class RecordingBackend(NullBackend):
+        def text_unit(self, unit):
+            recorded.append(unit)
+
+    backend = RecordingBackend(engine.enqueue)
+    backend.running = True
+    engine.backend = backend
+    sent = []
+    engine.session = SimpleNamespace(
+        peer_name='Peer', peer_features=[], send=lambda msg: sent.append(msg) or True)
+    engine.peer_available = True
+    engine.state = 'sending'
+
+    engine.physical(dict(type='text', unit=32, _injected=True))
+    assert sent == []  # Older peer: do not emit a message it would reject.
+
+    engine.session.peer_features = ['text-input-v1']
+    engine.physical(dict(type='text', unit=32, _injected=True))
+    engine.physical(dict(type='text', unit=True, _injected=True))
+    assert sent == [dict(type='text', unit=32)]
+    assert valid_input(sent[0])
+
+    # Text during the handoff window is kept. Moves in that window are still discarded.
+    engine.state = 'pending'
+    engine.physical(dict(type='text', unit=33, _injected=True))
+    engine.physical(dict(type='move', dx=4, dy=0, _injected=True))
+    assert engine.pending_events == [dict(type='text', unit=33)]
+    assert engine.pending_moves_discarded == 1
+    engine.receive(dict(type='entered'))
+    assert sent[-1] == dict(type='text', unit=33)
+    assert engine.state == 'sending'
+
+    engine.state = 'local'
+    engine.physical(dict(type='text', unit=32, _injected=True))
+    assert sent == [dict(type='text', unit=32), dict(type='text', unit=33)]
+
+    engine.state = 'receiving'
+    engine.receive(dict(type='text', unit=32))
+    engine.receive(dict(type='text', unit=True))
+    assert recorded == [32]
+
+    # A Win that was held back until a payload must be mirrored before the text, not dropped.
+    emitted = []
+    route = NullBackend(lambda event: emitted.append(event) or True)
+    route.configure(forward_injected=True, passthrough_triggers=['LWin'])
+    route.capture(True)
+    assert route.passthrough(dict(type='key', key=227, down=True))
+    assert route.passthrough_injected(dict(type='key', key=227, down=False)) == 'local'
+    assert route.forwarded_injected(dict(type='key', key=20, down=True))
+    assert route.forwarded_injected(dict(type='key', key=20, down=False))
+    assert route.passthrough(dict(type='key', key=227, down=False))
+    assert route.passthrough_injected(dict(type='key', key=227, down=True)) == 'drop'
+    emitted.clear()
+    assert route.forwarded_injected(dict(type='text', unit=32))
+    assert emitted == [
+        dict(type='key', key=227, down=True, _injected=True),
+        dict(type='text', unit=32, _injected=True),
+    ]
+
+    from mouseshare.input.keymap import packet_hook_action, unicode_key_inputs
+    from mouseshare.network import input_features
+
+    assert packet_hook_action(0xE7, 32, True) == ("text", 32)
+    assert packet_hook_action(0xE7, 0x10020, False) == ("swallow", None)
+    assert packet_hook_action(0x41, 0x1E, True) == ("", None)
+    assert decode_windows_key(0xE7, 32, 0x10) is None
+    down, up = unicode_key_inputs(32)
+    assert down == (0, 32, 0x0004)
+    assert up == (0, 32, 0x0006)
+    assert down[2] & 0x0008 == 0 and up[2] & 0x0008 == 0
+    windows = input_features("Windows")
+    other = input_features("Darwin")
+    assert windows[:-1] == other
+    assert windows[-1] == "text-input-v1"
+    assert "text-input-v1" not in other

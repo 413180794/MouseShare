@@ -57,12 +57,16 @@ class MacBackend(BaseBackend):
                 native = {1: 0, 2: 1, 3: 2, 4: 3, 5: 4}.get(button)
                 if native is not None and not Q.CGEventSourceButtonState(state, native):
                     self.recovered_releases += 1
-                    self.physical(dict(type='button', button=button, down=False))
+                    self.physical(dict(type='button', button=button, down=False, _synthetic=True))
 
     def cursor_hidden(self, hidden):
         trace.record('shield_request', hidden=hidden)
         self._cursor_shield.set_enabled(hidden)
         self.cursor_is_hidden = bool(hidden)
+
+    def macro_modifiers_held(self):
+        flags = Q.CGEventSourceFlagsState(Q.kCGEventSourceStateCombinedSessionState)
+        return any(flags & mask for mask in MODIFIER_FLAGS.values())
 
     def focus_token(self):
         import AppKit
@@ -280,6 +284,8 @@ class MacBackend(BaseBackend):
                 message = {"type": "button", "button": button,
                            "down": kind in (Q.kCGEventLeftMouseDown, Q.kCGEventRightMouseDown,
                                             Q.kCGEventOtherMouseDown)}
+                if Q.CGEventGetIntegerValueField(event, Q.kCGEventSourceStateID) != Q.kCGEventSourceStateHIDSystemState:
+                    message["_synthetic"] = True
             with self._capture_lock:
                 if message["type"] == "move" and self.captured:
                     self.stationary_event(event)

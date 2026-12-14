@@ -120,6 +120,7 @@ class X11:
             (self.x, 'XGrabPointer', Int, [D, U, Int, C.c_uint, Int, Int, U, U, U]),
             (self.x, 'XGrabKeyboard', Int, [D, U, Int, Int, Int, U]),
             (self.x, 'XUngrabPointer', Int, [D, U]), (self.x, 'XUngrabKeyboard', Int, [D, U]),
+            (self.x, 'XQueryKeymap', Int, [D, P(C.c_ubyte)]),
             (self.x, 'XGetInputFocus', Int, [D, P(U), P(Int)]),
             (self.x, 'XGrabKey', Int, [D, Int, C.c_uint, U, Int, Int, Int]),
             (self.x, 'XUngrabKey', Int, [D, Int, C.c_uint, U]),
@@ -502,6 +503,14 @@ class LinuxBackend(BaseBackend):
             info = SaverInfo()
             success = self.api.ss.XScreenSaverQueryInfo(self.display, self.root, C.byref(info))
             return not success or info.state != 1
+
+    def macro_modifiers_held(self):
+        with self.lock:
+            keys = (C.c_ubyte * 32)()
+            if not self.display or not self.api.x.XQueryKeymap(self.display, keys):
+                return True
+            return any(keys[code // 8] & (1 << (code % 8))
+                       for code in (HID_TO_X11[hid] for hid in range(224, 232)))
 
     def focus_token(self):
         with self.lock:

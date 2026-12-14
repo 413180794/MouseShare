@@ -89,7 +89,8 @@ jobs:
         shell: pwsh
         run: |
           $installDir = Join-Path $env:RUNNER_TEMP 'MouseShare-Install-Test'
-          $setup = Resolve-Path 'dist/MouseShare-0.7.11-Windows-x64-Setup.exe'
+          $version = python -c "from mouseshare import __version__; print(__version__)"
+          $setup = Resolve-Path "dist/MouseShare-$version-Windows-x64-Setup.exe"
           $arguments = @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/SP-', "/DIR=`"$installDir`"", '/TASKS=""')
           $installer = Start-Process $setup -ArgumentList $arguments -Wait -PassThru
           if ($installer.ExitCode -ne 0) { throw "Installer failed: $($installer.ExitCode)" }
@@ -139,6 +140,6 @@ jobs:
           # Never auto-promote an unverified tag to latest; always create a draft
           # so verify_release.py / publish-verified.yml controls formal publication.
           gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
-            --title "MouseShare $GITHUB_REF_NAME" --draft \
+            --target "$(git rev-parse HEAD)" --title "MouseShare $GITHUB_REF_NAME" --draft \
             --notes-file ../docs/RELEASE.md ./*
 

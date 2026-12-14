@@ -16,7 +16,9 @@ from .updater import (
     RELEASES_PAGE,
     UpdateCancelled,
     UpdateCheckResult,
+    UpdateError,
     check_for_update,
+    check_update_target,
     detect_install_mode,
     download_and_verify,
     fetch_checksums,
@@ -152,8 +154,8 @@ class UpdateDialog(QDialog):
         self.progress_bar.hide()
         self.recheck_button.setEnabled(True)
         self.close_button.setText(tr('稍后') if result.status == "update_available" else tr('关闭'))
-        mode = result.install_mode or self._mode_detector()
         if result.status == "update_available" and result.release:
+            mode = result.install_mode or self._mode_detector()
             rel = result.release
             self.heading_label.setText(tr('发现新版本 v{p0}', p0=rel.version))
             self.badge.set_status(tr('有新版本'), "active")
@@ -205,7 +207,14 @@ class UpdateDialog(QDialog):
         self.status_label.setText(tr('正在检查 GitHub 正式版 Release…'))
 
         def worker():
-            res = self._checker(current_version=__version__, install_mode=self._mode_detector())
+            try:
+                res = self._checker(current_version=__version__, install_mode=self._mode_detector())
+            except Exception as exc:
+                res = UpdateCheckResult(
+                    status="error",
+                    current_version=__version__,
+                    message=tr('检查更新失败：{p0}', p0=type(exc).__name__),
+                )
             self._signals.checked.emit(res)
 
         threading.Thread(target=worker, daemon=True, name="update-check").start()
@@ -218,7 +227,12 @@ class UpdateDialog(QDialog):
             return
         release = self.result.release
         asset = self.result.asset
-        mode = self.result.install_mode or self._mode_detector()
+        try:
+            mode = self.result.install_mode or self._mode_detector()
+            check_update_target(mode)
+        except UpdateError as exc:
+            self._on_download_failed(exception_text(exc))
+            return
         self._downloading = True
         self._cancel.clear()
         self.install_button.setEnabled(False)
@@ -249,6 +263,7 @@ class UpdateDialog(QDialog):
                 if self._launcher is launch_update:
                     should_quit, message = self._launcher(
                         verified, mode, work_dir, expected_sha256=expected,
+                        target_version=release.version,
                     )
                 else:
                     should_quit, message = self._launcher(verified, mode, work_dir)

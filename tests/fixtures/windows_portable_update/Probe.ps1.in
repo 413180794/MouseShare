@@ -1,0 +1,44 @@
+# Use only in an isolated, disposable Windows profile. No product or sidecar entry point.
+$ErrorActionPreference = 'Stop'
+if ($PSVersionTable.PSVersion.Major -ne 5 -or $PSVersionTable.PSVersion.Minor -ne 1) { throw 'Requires Windows PowerShell 5.1' }
+$root = $PSScriptRoot
+$games = [IO.File]::ReadAllLines("$root\games.txt")
+function Assert-Idle {
+  if (-not $games.Count) { throw 'Missing process list' }
+  foreach ($p in [Diagnostics.Process]::GetProcesses()) {
+    if (($p.ProcessName + '.exe') -in $games) { throw 'Game runtime active' }
+  }
+}
+@FUNCTION@
+Assert-Idle
+$exe = "$root\Capture.exe"
+if (Test-Path -LiteralPath $exe) { throw 'Use a fresh lab' }
+$fw = "$env:SystemRoot\Microsoft.NET\Framework64\v4.0.30319"
+& "$fw\csc.exe" /nologo /noconfig /nostdlib+ "/reference:$fw\mscorlib.dll" /target:winexe "/out:$exe" "$root\Capture.cs"
+if ($LASTEXITCODE -ne 0) { throw 'Capture compiler failed' }
+$hash = (Get-FileHash -LiteralPath $exe).Hash
+$names = @('张 三','JaneDoe','Jane Doe','张三','张  三  甲','JaneDoe','张  三  甲',"O'Brien 中文",'张 三','张 三','张 三','张 三')
+for ($i = 0; $i -lt $names.Count; $i++) {
+  $env:CASE_ID = 'q' + $i.ToString('D2')
+  $env:LOCALAPPDATA = "$root\Users\" + $names[$i] + "\AppData\Local"
+  $receipt = "$env:LOCALAPPDATA\MouseShare\updates\0.7.12\handoff"
+  $round = '0123456789abcdef0123456789abcdef'
+  $work = if ($i -lt 5) { "$root\work" } else { "$root\Work Space 中文" }
+  [void][IO.Directory]::CreateDirectory($receipt)
+  [void][IO.Directory]::CreateDirectory($work)
+  Set-Location -LiteralPath $work
+  [Environment]::CurrentDirectory = $work
+  Assert-Idle
+  if ((Get-FileHash -LiteralPath $exe).Hash -ne $hash) { throw 'Capture changed' }
+  if ($i -lt 8) {
+    $child = Start-MouseShareProcess $exe '' $round $receipt
+  } elseif ($i -lt 11) {
+    $notice = @('rolled_back','failed','hash_mismatch')[$i - 8]
+    $child = Start-MouseShareProcess $exe $notice
+  } else {
+    $child = Start-MouseShareProcess $exe '' '' ''
+  }
+  if ($null -eq $child -or -not $child.WaitForExit(15000) -or $child.ExitCode -ne 0) { throw "Capture failed $i" }
+  $child.Dispose()
+}
+Write-Output "Captured 12 cases on $($PSVersionTable.PSVersion). Run check.py."

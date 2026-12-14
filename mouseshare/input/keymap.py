@@ -71,6 +71,52 @@ WIN_VK_DIRECT = {
 # #MenuMaskKey / PowerToys) to suppress the Windows Start Menu or Alt menu bar.
 MENU_MASK_VKS = frozenset({0x07, 0xE8, 0xFF})
 VK_PACKET = 0xE7
+KEYEVENTF_UNICODE = 0x0004
+KEYEVENTF_KEYUP = 0x0002
+
+
+# These units are not text we will inject on another computer. Tab and line
+# feed stay allowed: macros use them as characters. The hook still owns whether
+# a unit reaches this process at all.
+ILLEGAL_TEXT_UNITS = frozenset({0x0000, 0x0008, 0x000D, 0x001B, 0x007F})
+
+
+def classify_text_unit(unit) -> str:
+    """Classify one UTF-16 code unit. The result is a label, never the unit itself."""
+    if type(unit) is not int or unit < 0 or unit > 0xFFFF:
+        return "invalid"
+    if 0xD800 <= unit <= 0xDBFF:
+        return "high"
+    if 0xDC00 <= unit <= 0xDFFF:
+        return "low"
+    if unit in ILLEGAL_TEXT_UNITS:
+        return "illegal"
+    return "scalar"
+
+
+def packet_hook_action(vk: int, scan: int, down: bool) -> tuple[str, int | None]:
+    """Route one VK_PACKET hook event without treating the unit as a HID key.
+
+    Key-down is a single UTF-16 unit. Key-up is swallowed so the receiver's
+    own down/up pair is not typed a second time. Any other virtual key is
+    not a packet.
+    """
+    if vk != VK_PACKET:
+        return "", None
+    if not down:
+        return "swallow", None
+    return "text", scan & 0xFFFF
+
+
+def unicode_key_inputs(unit: int) -> tuple[tuple[int, int, int], tuple[int, int, int]]:
+    """Return (wVk, wScan, dwFlags) for one KEYEVENTF_UNICODE down/up pair.
+
+    wVk stays 0. The unit is wScan. KEYEVENTF_SCANCODE is not set.
+    """
+    unit &= 0xFFFF
+    down = (0, unit, KEYEVENTF_UNICODE)
+    up = (0, unit, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP)
+    return down, up
 
 
 def is_altgr_fake_ctrl(vk: int, scan: int) -> bool:

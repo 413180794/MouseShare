@@ -114,6 +114,11 @@ def valid_input(message):
         return token('request') and isinstance(message.get('message'), str) and len(message['message']) <= 160
     if kind == "move":
         return number(message.get("dx"), -8192, 8192) and number(message.get("dy"), -8192, 8192)
+    if kind == "text":
+        # One UTF-16 unit from VK_PACKET. No extra fields, so the character is not copied beside it.
+        unit = message.get("unit")
+        return (set(message) <= {"type", "unit", "flow"}
+                and type(unit) is int and 0 <= unit <= 0xFFFF)
     if kind == "key":
         return type(message.get("key")) is int and 4 <= message["key"] <= 231 and type(message.get("down")) is bool
     if kind == "button":

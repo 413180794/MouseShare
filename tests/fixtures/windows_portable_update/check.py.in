@@ -1,0 +1,47 @@
+"""Compare the recorder's argv with the real parser. No application imports."""
+import argparse
+import contextlib
+import io
+import json
+import sys
+from pathlib import Path, PureWindowsPath
+
+
+def parse():
+@PARSER@    return vars(args)
+
+
+def check(index):
+    case = f"q{index:02}"
+    raw, cwd, local, reset, *argv = (root / (case + ".txt")).read_text(encoding="utf-8").splitlines()
+    user = ("张 三", "JaneDoe", "Jane Doe", "张三", "张  三  甲", "JaneDoe", "张  三  甲", "O'Brien 中文")
+    base = PureWindowsPath(cwd).parent
+    expected_local = base / "Users" / (user[index] if index < 8 else "张 三") / "AppData" / "Local"
+    receipt = str(expected_local / "MouseShare" / "updates" / "0.7.12" / "handoff")
+    round_id = "0123456789abcdef" * 2
+    notice = ("rolled_back", "failed", "hash_mismatch")[index - 8] if 8 <= index < 11 else ""
+    target = ["--update-round", round_id, "--update-receipt-dir", receipt] if index < 8 else (
+        ["--update-notice", notice] if notice else [])
+    sys.argv = ["MouseShare.exe", *argv]
+    errors = io.StringIO()
+    parsed = None
+    code = 0
+    with contextlib.redirect_stderr(errors):
+        try:
+            parsed = parse()
+        except SystemExit as exc:
+            code = exc.code
+    ok = (reset == "1" and local == str(expected_local)
+          and PureWindowsPath(cwd).name == ("work" if index < 5 else "Work Space 中文")
+          and argv == target and parsed is not None and not parsed["minimized"]
+          and parsed["update_round"] == (round_id if index < 8 else "")
+          and parsed["update_receipt_dir"] == (receipt if index < 8 else "")
+          and parsed["update_notice"] == notice)
+    print(json.dumps(dict(case=case, raw=raw, cwd=cwd, local=local, argv=argv, target=target,
+                          exit_parse=code, stderr=errors.getvalue(), parsed=parsed, ok=ok)))
+    return ok
+
+
+root = Path(__file__).resolve().parent
+results = [check(i) for i in range(12)]
+sys.exit(0 if all(results) else 1)

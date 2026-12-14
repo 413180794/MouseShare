@@ -124,11 +124,12 @@ def build_relaunch_args(
     return exe, ["-m", "mouseshare", *cleaned]
 
 
-def relaunch_as_admin(*, wait_pid: int | None = None, argv: list[str] | None = None) -> bool:
+def relaunch_as_admin(*, wait_pid: int | None = None, argv: list[str] | None = None,
+                      executable: str | None = None) -> bool:
     """Request UAC elevation via ShellExecuteW('runas'). Returns True if accepted."""
     if sys.platform != "win32":
         return False
-    exe, args = build_relaunch_args(argv, wait_pid=wait_pid, elevated_attempt=True)
+    exe, args = build_relaunch_args(argv, wait_pid=wait_pid, elevated_attempt=True, executable=executable)
     params = subprocess.list2cmdline(args)
     shell32 = C.WinDLL("shell32", use_last_error=True)
     shell32.ShellExecuteW.argtypes = [

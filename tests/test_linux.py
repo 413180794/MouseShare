@@ -477,3 +477,89 @@ def test_native_receiver_repeated_network_down_does_not_restart_xorg_repeat():
         backend.stop()
         x.XDestroyWindow(display, window)
         x.XCloseDisplay(display)
+
+
+def test_windows_startup_reads_and_repairs_current_registration(monkeypatch):
+    import subprocess
+    import sys
+    import mouseshare.startup as startup
+    run_key = r"Software\Microsoft\Windows\CurrentVersion\Run"
+    approved_key = r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run"
+    store = {}
+    keys = {run_key}
+
+    class Key:
+        def __init__(self, subkey):
+            self.subkey = subkey
+        def __enter__(self):
+            return self
+        def __exit__(self, *args):
+            return False
+
+    def open_key(root, subkey, *args):
+        if subkey not in keys:
+            raise FileNotFoundError(subkey)
+        return Key(subkey)
+
+    def create_key(root, subkey):
+        keys.add(subkey)
+        return Key(subkey)
+
+    def query(key, name):
+        try:
+            return store[(key.subkey, name)]
+        except KeyError:
+            raise FileNotFoundError(name) from None
+
+    def write(key, name, reserved, kind, value):
+        store[(key.subkey, name)] = (value, kind)
+
+    def delete(key, name):
+        try:
+            del store[(key.subkey, name)]
+        except KeyError:
+            raise FileNotFoundError(name) from None
+
+    fake = type("FakeWinreg", (), {
+        "HKEY_CURRENT_USER": 1, "REG_SZ": 1, "REG_EXPAND_SZ": 2, "REG_BINARY": 3, "KEY_SET_VALUE": 2,
+        "OpenKey": staticmethod(open_key), "CreateKey": staticmethod(create_key),
+        "QueryValueEx": staticmethod(query), "SetValueEx": staticmethod(write),
+        "DeleteValue": staticmethod(delete),
+    })()
+    monkeypatch.setitem(sys.modules, 'winreg', fake)
+    monkeypatch.setattr(startup.sys, 'platform', 'win32')
+    monkeypatch.setattr(startup.sys, 'frozen', True, raising=False)
+    monkeypatch.setattr(startup.sys, 'executable', r'C:\应用 程序\MouseShare.exe', raising=False)
+    assert startup.is_enabled() is False
+    startup.set_enabled(True)
+    expected = subprocess.list2cmdline(startup.command())
+    assert store[(run_key, 'MouseShare')][0] == expected
+    assert startup.is_enabled() is True
+    store[(run_key, 'MouseShare')] = ('C:\\old\\MouseShare.exe', 1)
+    assert startup.is_enabled() is False
+    startup.set_enabled(True)
+    assert store[(run_key, 'MouseShare')][0] == expected
+    startup.set_enabled(False)
+    assert startup.is_enabled() is False
+    assert (run_key, 'MouseShare') not in store
+    assert (approved_key, 'MouseShare') not in store
+
+
+def test_macro_modifiers_include_keys_held_before_listener_started():
+    backend = LinuxBackend(lambda event: True)
+    assert backend.macro_modifiers_held()
+    backend.display = object()
+    held = set()
+
+    def query(display, keys):
+        for hid in held:
+            code = HID_TO_X11[hid]
+            keys[code // 8] |= 1 << (code % 8)
+        return 1
+
+    backend.api = SimpleNamespace(x=SimpleNamespace(XQueryKeymap=query))
+    assert not backend.macro_modifiers_held()
+    for hid in range(224, 232):
+        held.add(hid)
+        assert backend.macro_modifiers_held()
+        held.clear()

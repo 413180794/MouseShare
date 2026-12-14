@@ -9,7 +9,7 @@ import sys
 import threading
 import time
 
-from PySide6.QtCore import QObject, QSize, Qt, QTimer, QUrl, Signal
+from PySide6.QtCore import QObject, QSignalBlocker, QSize, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtNetwork import QLocalServer, QLocalSocket
 from PySide6.QtWidgets import (
@@ -31,7 +31,8 @@ from .clipboard import ClipboardSync
 from .config import Settings
 from .drop_overlay import EdgePortal
 from .elevation import is_elevated, relaunch_as_admin, wait_for_pid_exit
-from .engine import Engine
+from .macro_engine import MacroEngine
+from .macro_panel import MacroPanel
 from .file_clipboard import FileClipboard
 from .games import GAMES, add_defaults
 from .i18n import exception_text, language, set_language, tr
@@ -62,7 +63,18 @@ from .share_ui import SharePanel
 from .sharing import SharingService
 from .trigger_picker import TriggerPicker
 from .update_ui import UpdateDialog
-from .updater import check_for_update, cleanup_after_update, detect_install_mode
+from .updater import (
+    UpdateCheckResult,
+    UpdateError,
+    check_for_update,
+    cleanup_after_update,
+    confirm_portable_unrestored,
+    consume_portable_user_notice,
+    detect_install_mode,
+    verify_windows_location,
+    windows_path_warning,
+    write_update_handoff_receipt,
+)
 from .ui import (
     ACCENT,
     INK_2,
@@ -98,10 +110,27 @@ class Bridge(QObject):
     update_result = Signal(object, bool)
 
 
+def _recovery_warning(code):
+    if code == "unverified_path":
+        return windows_path_warning()
+    return tr('无法根据恢复标志确认文件已全部还原。请检查文件占用和权限，保留标志和备份。如仍无法启动，请将已核验的完整旧版包解压到新的空目录，从那里启动。')
+
+
+def _relaunch_as_admin(mode):
+    if mode is None:
+        return relaunch_as_admin(wait_pid=os.getpid())
+    verify_windows_location(mode)
+    if mode.kind == "windows_portable":
+        code = confirm_portable_unrestored(mode.app_dir)
+        if code:
+            raise UpdateError(_recovery_warning(code))
+    return relaunch_as_admin(wait_pid=os.getpid(), executable=str(mode.executable))
+
 
 class MainWindow(QMainWindow):
-    def __init__(self, settings, identity, demo=False):
+    def __init__(self, settings, identity, demo=False, *, startup_mode=None):
         super().__init__()
+        self._startup_mode = startup_mode
         self.settings, self.identity, self.demo = settings, identity, demo
         set_language(settings.get('language', 'system'))
         self.peers, self.dialogs = {}, {}
@@ -118,7 +147,7 @@ class MainWindow(QMainWindow):
         self.bridge.status.connect(self.show_status)
         self.bridge.error.connect(self.notice)
         self.bridge.update_result.connect(self._handle_update_result)
-        self.engine = Engine(settings, self.bridge.status.emit, local_id=identity.id,
+        self.engine = MacroEngine(settings, self.bridge.status.emit, local_id=identity.id,
                              auxiliary=self.bridge.auxiliary.emit)
         self.bridge.auxiliary.connect(self.engine_event)
         self.backend = create_backend(self.engine.enqueue)
@@ -163,13 +192,16 @@ class MainWindow(QMainWindow):
                 self.discovery.start()
             except OSError:
                 self.notice(tr('共享端口 24872 被占用。请检查是否运行了另一份 MouseShare。'))
-            QTimer.singleShot(8000, self._schedule_update_cleanup)
-            if self.settings.get('auto_check_updates', True):
-                QTimer.singleShot(4000, lambda: self.check_for_updates(silent=True))
+            self._schedule_updates()
         else:
             self.show_status({"state": "local", "game": False, "manual_game": False, "auto_reason": "",
                               "paused": False, "connected": False, "peer_available": False,
                               "peer_name": "", "ready": False, "error": tr('演示界面 · 输入共享未启动')})
+
+    def _schedule_updates(self):
+        QTimer.singleShot(8000, self._schedule_update_cleanup)
+        if self.settings.get('auto_check_updates', True):
+            QTimer.singleShot(4000, lambda: self.check_for_updates(silent=True))
 
     def build_ui(self):
         shell = QWidget()
@@ -198,7 +230,8 @@ class MainWindow(QMainWindow):
         self.stack = QStackedWidget()
         self.stack.setObjectName("pages")
         for index, (label, icon) in enumerate([(tr('设备连接'), "devices"), (tr('共享设置'), "settings"),
-                                                (tr('游戏模式'), "game"), (tr('文件与剪贴板'), "devices"), (tr('屏幕布局'), "devices")]):
+                                                (tr('游戏模式'), "game"), (tr('文件与剪贴板'), "devices"), (tr('屏幕布局'), "devices"),
+                                                (tr('跨屏宏'), "devices")]):
             button = QPushButton(label)
             button.setObjectName("nav")
             button.setIcon(line_icon(icon, INK_2, checked=ACCENT))
@@ -247,10 +280,14 @@ class MainWindow(QMainWindow):
                                           lambda value: self.engine.command("layout", layout=value))
         layout.addWidget(self.layout_editor)
         layout.addStretch()
+        self.macros = MacroPanel(self)
         self.stack.currentChanged.connect(lambda i: self.nav_group.button(i).setChecked(True))
 
     def engine_event(self, event):
         if self.closed:
+            return
+        if event['type'] == 'macro_status':
+            self.macros.update(event)
             return
         if event['type'] == 'layout_applied':
             self.layout_editor.applied(event['layout'])
@@ -477,8 +514,27 @@ class MainWindow(QMainWindow):
         self.swap.setToolTip(tr('接收远端输入时，沿用另一台电脑的复制粘贴修饰键习惯。'))
         form.addRow(tr('接收时的修饰键'), self.swap)
         self.startup = QCheckBox(tr('登录后自动启动'))
-        self.startup.setChecked(self.settings.get("startup"))
-        form.addRow(tr('开机启动'), self.startup)
+        from .startup import checkbox_state
+        startup_checked, startup_hint = checkbox_state(bool(self.settings.get("startup")))
+        # Programmatic fill is not a user choice. Only a later toggle may write login items.
+        self._startup_shown = bool(startup_checked)
+        self._startup_migrate = False
+        self._startup_migrate_snapshot = None
+        self.startup.setChecked(bool(startup_checked))
+        self.startup_hint = text_label("", "hint", True)
+        self._apply_startup_hint(startup_hint)
+        self.startup.toggled.connect(self._on_startup_toggled)
+        self.startup_migrate = QPushButton(tr('迁到独立登录值名'))
+        self.startup_migrate.clicked.connect(self._request_login_migration)
+        startup_field = QFrame()
+        startup_column = QVBoxLayout(startup_field)
+        startup_column.setContentsMargins(0, 0, 0, 0)
+        startup_column.setSpacing(4)
+        startup_column.addWidget(self.startup)
+        startup_column.addWidget(self.startup_hint)
+        startup_column.addWidget(self.startup_migrate)
+        form.addRow(tr('开机启动'), startup_field)
+        self._sync_migrate_button()
         self.pointer_highlight = QCheckBox(tr('远端控制时显示彩色光圈'))
         self.pointer_highlight.setChecked(self.settings.get('remote_pointer', True))
         form.addRow(tr('光标识别'), self.pointer_highlight)
@@ -688,7 +744,7 @@ class MainWindow(QMainWindow):
             label.style().polish(label)
 
     def settings_changed(self, *args):
-        dirty = self.form_values() != self.saved_form
+        dirty = self.form_values() != self.saved_form or bool(getattr(self, "_startup_migrate", False))
         for button in self.save_buttons:
             button.setEnabled(dirty)
         self.save_feedback(tr('有未保存的更改') if dirty else
@@ -772,12 +828,120 @@ class MainWindow(QMainWindow):
         self.tray.show()
 
     def show_normal(self):
+        self._refresh_login_startup_on_show()
         self.show()
         self.raise_()
         self.activateWindow()
 
+    def _startup_user_changed(self):
+        if not hasattr(self, "_startup_shown"):
+            return False
+        return bool(self.startup.isChecked()) != bool(self._startup_shown)
+
+    def _apply_startup_hint(self, hint):
+        text = hint or ""
+        self.startup.setToolTip(text)
+        self.startup_hint.setText(text)
+        self.startup_hint.setVisible(bool(str(text)))
+
+    def _apply_startup_hint_from_system(self):
+        from .startup import checkbox_state
+        checked, hint = checkbox_state(bool(self.settings.get("startup")))
+        if self._startup_user_changed() or bool(self.startup.isChecked()) != bool(checked):
+            return
+        self._apply_startup_hint(hint)
+
+    def _on_startup_toggled(self, _checked):
+        if not self.startup.isChecked():
+            expired = False
+            if getattr(self, "_startup_migrate", False):
+                expired = self._startup_migration_bound() != "ok"
+            self._startup_migrate = False
+            self._startup_migrate_snapshot = None
+            if expired:
+                self._load_startup_checkbox()
+                return
+        self._sync_migrate_button()
+        if self._startup_user_changed():
+            self._apply_startup_hint(tr(
+                "登录启动的勾选还没保存。请点击「保存设置」后才会写入或删除登录项。"))
+            return
+        if self._startup_migrate:
+            self._apply_startup_hint(tr(
+                "已选择迁到独立登录值名。请点击「保存设置」后才会迁移；只保存其他设置不会迁移。"))
+            return
+        self._apply_startup_hint_from_system()
+
+    def _sync_migrate_button(self):
+        from .startup import migration_available
+        pending_off = self._startup_user_changed() and not self.startup.isChecked()
+        self.startup_migrate.setVisible(bool(migration_available()) and not pending_off)
+
+    def _startup_migration_bound(self):
+        from .startup import migration_still_bound
+        return migration_still_bound(getattr(self, "_startup_migrate_snapshot", None))
+
+    def _request_login_migration(self):
+        from .startup import migration_available, migration_binding
+        if not migration_available():
+            return
+        if self._startup_user_changed() and not self.startup.isChecked():
+            return
+        binding = migration_binding()
+        if binding is None:
+            text = tr("无法读取登录启动项，未更改登录项。")
+            self.notice(text)
+            self.save_feedback(text, warning=True)
+            return
+        self._startup_migrate = True
+        self._startup_migrate_snapshot = binding
+        self._apply_startup_hint(tr(
+            "已选择迁到独立登录值名。请点击「保存设置」后才会迁移；只保存其他设置不会迁移。"))
+        self.settings_changed()
+
+    def _load_startup_checkbox(self):
+        from .startup import checkbox_state
+        checked, hint = checkbox_state(bool(self.settings.get("startup")))
+        blocker = QSignalBlocker(self.startup)
+        self.startup.setChecked(bool(checked))
+        del blocker
+        self._startup_shown = bool(checked)
+        self._startup_migrate = False
+        self._startup_migrate_snapshot = None
+        if hasattr(self, "saved_form"):
+            self.saved_form = {**self.saved_form, "startup": bool(checked)}
+        self._apply_startup_hint(hint)
+        if hasattr(self, "startup_migrate"):
+            self._sync_migrate_button()
+        if hasattr(self, "save_buttons"):
+            self.settings_changed()
+
+    def _refresh_login_startup_on_show(self):
+        if not hasattr(self, "startup"):
+            return
+        if getattr(self, "_startup_migrate", False) and not self._startup_user_changed():
+            if self._startup_migration_bound() == "ok":
+                self._apply_startup_hint(tr(
+                    "已选择迁到独立登录值名。请点击「保存设置」后才会迁移；只保存其他设置不会迁移。"))
+            else:
+                self._load_startup_checkbox()
+        elif self._startup_user_changed():
+            self._apply_startup_hint(tr(
+                "登录启动的勾选还没保存。请点击「保存设置」后才会写入或删除登录项。"))
+        else:
+            self._load_startup_checkbox()
+        if hasattr(self, "saved_form") and self.form_values() != self.saved_form:
+            message = tr("还有未保存的更改。关闭窗口不会保存，请点击「保存设置」。")
+            self.notice(message)
+            self.save_feedback(message, warning=True)
+
     def notice(self, text):
         self.notice_label.setText(text)
+
+    def _text_notice_suppressed(self, state):
+        if state.get('error') or not state.get('ready') or state.get('system_blocked'):
+            return True
+        return bool(state.get('elevated_foreground') and not state.get('elevated'))
 
     def show_status(self, state):
         if state.get('active_peer'):
@@ -846,6 +1010,13 @@ class MainWindow(QMainWindow):
                     '检测到高权限窗口（{p0}），普通权限下无法捕获其组合键；请在「共享设置」点击「以管理员身份重启」。',
                     p0=state['elevated_foreground'],
                 ))
+        text_notice = state.get('text_notice') or ''
+        previous_notice = previous_state.get('text_notice') or ''
+        # Permission, elevation and system-pause notices outrank a text-cancel line.
+        if text_notice and text_notice != previous_notice and not self._text_notice_suppressed(state):
+            self.notice(text_notice)
+        elif previous_notice and not text_notice and self.notice_label.text() == str(previous_notice):
+            self.notice(tr('自动发现同一局域网内的设备，配对后加密连接。'))
         if state.get('game') or state.get('paused') or state.get('system_blocked') or not state['connected']:
             self.sharing.pause()
         if hasattr(self, 'share_panel'):
@@ -873,6 +1044,7 @@ class MainWindow(QMainWindow):
         self.refresh_peers()
 
     def refresh_peers(self):
+        self.macros.refresh_peers()
         selected = self.selected_id()
         trusted = self.settings.get("peers")
         rows = {key: dict(value, id=key, os="", seen=0) for key, value in trusted.items()}
@@ -1059,22 +1231,62 @@ class MainWindow(QMainWindow):
             self.save_feedback(message, warning=True)
             return
         try:
-            from .startup import set_enabled
-            if self.startup.isChecked() != self.settings.get("startup"):
-                set_enabled(self.startup.isChecked())
+            from .startup import apply_checkbox
+            dropped = None
+            if getattr(self, "_startup_migrate", False) and self.startup.isChecked():
+                dropped = self._startup_migration_bound()
+                if dropped != "ok":
+                    # The click is no longer the registry in front of the user.
+                    # Reload that registry and do not take the ordinary enable path.
+                    self._load_startup_checkbox()
+                else:
+                    dropped = None
+            migrate = bool(getattr(self, "_startup_migrate", False)) and self.startup.isChecked()
+            if dropped is None and (migrate or self._startup_user_changed()):
+                # Run stores the launch path. Re-resolve that path too, since a
+                # link can change even while the original target still exists.
+                if self._startup_mode is not None:
+                    current = detect_install_mode(
+                        platform_name="win32", machine=self._startup_mode.arch,
+                        frozen=True, executable=sys.executable,
+                    )
+                    if current != self._startup_mode:
+                        raise UpdateError(windows_path_warning())
+                apply_checkbox(
+                    True if migrate and not self._startup_user_changed() else self.startup.isChecked(),
+                    saved=bool(self.settings.get("startup")),
+                    explicit=True,
+                )
             self.trigger_picker.set_triggers(canonical_triggers)
             self.settings.set(**self.form_values())
             self.engine.sync_backend_settings()
             self.engine.command("changed")
             self.device_info.setText(tr('设备指纹  {p0}', p0=self.identity.id[:16]))
             self.update_map()
+            self._startup_migrate = False
+            self._startup_migrate_snapshot = None
+            self._startup_shown = bool(self.startup.isChecked())
             self.saved_form = self.form_values()
             self.form_saved_once = True
+            self._sync_migrate_button()
+            self._apply_startup_hint_from_system()
             self.settings_changed()
-            self.notice(tr('设置已保存。请在两台电脑上分别设置对方所在方向。'))
+            if dropped == "unreadable":
+                text = tr("无法读取登录启动项，未更改登录项。")
+                self.notice(text)
+                self.save_feedback(text, warning=True)
+            elif dropped == "changed":
+                text = tr("登录项刚刚被其他程序修改，未覆盖。")
+                self.notice(text)
+                self.save_feedback(text, warning=True)
+            else:
+                self.notice(tr('设置已保存。请在两台电脑上分别设置对方所在方向。'))
         except OSError as exc:
-            self.notice(exception_text(exc))
-            self.save_feedback(exception_text(exc), warning=True)
+            text = exception_text(exc)
+            if hasattr(self, "startup"):
+                self._load_startup_checkbox()
+            self.notice(text)
+            self.save_feedback(text, warning=True)
 
     def check_permissions(self):
         if self.permission_guide is None:
@@ -1096,7 +1308,12 @@ class MainWindow(QMainWindow):
         if self.backend.is_elevated():
             self.notice(tr('当前已以管理员身份运行。'))
             return
-        if relaunch_as_admin(wait_pid=os.getpid()):
+        try:
+            accepted = _relaunch_as_admin(self._startup_mode)
+        except UpdateError as exc:
+            self.notice(exception_text(exc))
+            return
+        if accepted:
             self.shutdown()
             QApplication.instance().quit()
         else:
@@ -1118,7 +1335,7 @@ class MainWindow(QMainWindow):
         threading.Thread(
             target=cleanup_after_update,
             args=(self.settings.directory,),
-            kwargs={"current_version": __version__},
+            kwargs={"current_version": __version__, "install_mode": self._startup_mode},
             daemon=True,
             name="update-cleanup",
         ).start()
@@ -1130,6 +1347,7 @@ class MainWindow(QMainWindow):
                 self._quit_for_update,
                 self,
                 checker=self._update_checker,
+                mode_detector=lambda: self._startup_mode or detect_install_mode(),
             )
         if self.latest_update is not None and not start_check:
             self.update_dialog.apply_result(self.latest_update)
@@ -1149,7 +1367,15 @@ class MainWindow(QMainWindow):
         self._checking_update = True
 
         def worker():
-            res = self._update_checker(current_version=__version__, install_mode=detect_install_mode())
+            try:
+                res = self._update_checker(current_version=__version__,
+                                           install_mode=self._startup_mode or detect_install_mode())
+            except Exception as exc:
+                res = UpdateCheckResult(
+                    status="error",
+                    current_version=__version__,
+                    message=tr('检查更新失败：{p0}', p0=type(exc).__name__),
+                )
             if not self.closed:
                 self.bridge.update_result.emit(res, True)
 
@@ -1197,6 +1423,8 @@ class MainWindow(QMainWindow):
             "rolled_back": tr('更新未能完成，已自动回滚并恢复到原版本。'),
             "hash_mismatch": tr('更新文件二次 SHA-256 校验未通过，已中止更新并恢复原版本。'),
             "failed": tr('更新未能完成，已恢复运行当前版本；可稍后重试或前往发布页手动下载。'),
+            "uncertain": tr('未能确认新版本已经接管。旧版备份已保留，请先确认正在运行的程序；不要删除该备份，也不要覆盖正在运行的文件。'),
+            "rollback_incomplete": tr('回滚没有全部完成，残留备份可能不完整。请不要启动混合目录，也不要删除仍在的备份。请将已核验的完整旧版包解压到新的空目录，只从新目录启动。'),
         }
         text = messages.get(code)
         if not text:
@@ -1247,7 +1475,35 @@ class MainWindow(QMainWindow):
         self.tray.hide()
 
 
+def _record_update_handoff(args, state: str) -> None:
+    """Record an early exit or the primary instance for this update round.
+
+    Failures are ignored. A missing or rejected receipt makes the sidecar treat
+    the result as uncertain instead of deleting the backup.
+    """
+    receipt_dir = getattr(args, "update_receipt_dir", "") or ""
+    round_id = getattr(args, "update_round", "") or ""
+    if not receipt_dir or not round_id:
+        return
+    try:
+        from pathlib import Path
+        write_update_handoff_receipt(
+            Path(receipt_dir),
+            round_id=round_id,
+            state=state,
+            version=__version__,
+            exe=sys.executable,
+            pid=os.getpid(),
+        )
+    except (OSError, ValueError):
+        return
+
+
 def main():
+    from .startup import RELEASE_OWNED_LOGIN_ARG, release_owned_login_startup
+    if RELEASE_OWNED_LOGIN_ARG in sys.argv[1:]:
+        release_owned_login_startup()
+        return 0
     parser = argparse.ArgumentParser(description="MouseShare")
     parser.add_argument("--minimized", action="store_true")
     parser.add_argument("--demo", action="store_true", help="Show UI without hooks or network")
@@ -1262,19 +1518,44 @@ def main():
                         help='Wait for a previous MouseShare process to exit before starting')
     parser.add_argument('--elevated-attempt', action='store_true',
                         help='Internal guard to prevent repeated UAC prompts')
-    parser.add_argument('--update-notice', choices=('cancelled', 'rolled_back', 'hash_mismatch', 'failed'),
-                        default='', help='Internal status banner shown after an aborted or rolled-back update')
+    parser.add_argument('--update-notice',
+                        choices=('cancelled', 'rolled_back', 'hash_mismatch', 'failed', 'uncertain', 'rollback_incomplete'),
+                        default='', help='Internal status banner shown after an aborted, uncertain, or rolled-back update')
+    parser.add_argument('--update-round', default='', help=argparse.SUPPRESS)
+    parser.add_argument('--update-receipt-dir', default='', help=argparse.SUPPRESS)
     args = parser.parse_args()
     set_language('system')
     if args.wait_pid:
         wait_for_pid_exit(args.wait_pid, timeout=5.0)
+    startup_mode = None
+    unrestored_code = ""
+    if (sys.platform == "win32" and getattr(sys, "frozen", False)
+            and not args.demo and not args.smoke_test and not args.drop_smoke_test
+            and not args.preview_drop and not args.paste_to):
+        try:
+            startup_mode = detect_install_mode(platform_name="win32", frozen=True, executable=sys.executable)
+            if startup_mode.kind == "windows_portable":
+                unrestored_code = confirm_portable_unrestored(startup_mode.app_dir)
+        except Exception:
+            unrestored_code = "unverified_path"
+        if unrestored_code:
+            # Stop before elevation, single-instance IPC, settings or input hooks.
+            app = QApplication.instance() or QApplication(sys.argv[:1])
+            QMessageBox.critical(None, "MouseShare", _recovery_warning(unrestored_code))
+            return 1
     if (sys.platform == "win32" and not args.demo and not args.smoke_test
             and not args.drop_smoke_test and not args.preview_drop
-            and not args.paste_to and not args.elevated_attempt):
+            and not args.paste_to and not args.elevated_attempt
+            and not unrestored_code):
         try:
             if Settings().get("run_as_admin", False) and not is_elevated():
-                if relaunch_as_admin(wait_pid=os.getpid()):
+                if _relaunch_as_admin(startup_mode):
+                    _record_update_handoff(args, "elevated_handoff")
                     return 0
+        except UpdateError as exc:
+            app = QApplication.instance() or QApplication(sys.argv[:1])
+            QMessageBox.critical(None, "MouseShare", exception_text(exc))
+            return 1
         except Exception:
             pass
     if sys.platform == "win32":
@@ -1320,6 +1601,7 @@ def main():
         existing.write(diagnostics_request(True, pointer=True) if args.pointer_trace else
                        diagnostics_request(True) if args.diagnostics else request(args.paste_to))
         existing.waitForBytesWritten(300)
+        _record_update_handoff(args, "yielded_to_instance")
         return 0
     QLocalServer.removeServer(name)
     server = QLocalServer()
@@ -1327,11 +1609,12 @@ def main():
     if not server.listen(name):
         QMessageBox.critical(None, "MouseShare", tr('无法启动本机控制服务，请重启应用。'))
         return 1
+    _record_update_handoff(args, "primary")
     try:
         settings = Settings()
         if args.pointer_trace and not args.demo:
             trace.enable(settings.directory)
-        window = MainWindow(settings, Identity(settings.directory), args.demo)
+        window = MainWindow(settings, Identity(settings.directory), args.demo, startup_mode=startup_mode)
         window.diagnostics_requested = args.diagnostics or args.pointer_trace
     except Exception as exc:
         QMessageBox.critical(None, "MouseShare", tr('启动失败：{p0}。请检查本机配置文件。', p0=type(exc).__name__))
@@ -1382,7 +1665,17 @@ def main():
         window.show()
         if sys.platform == "darwin" and not args.demo and not window.backend.permissions():
             QTimer.singleShot(0, window.check_permissions)
-    if args.update_notice:
-        QTimer.singleShot(0, lambda code=args.update_notice: window.show_update_notice(code))
+    notice_code = args.update_notice
+    if not notice_code and startup_mode and startup_mode.kind == "windows_portable":
+        try:
+            verify_windows_location(startup_mode)
+            notice_code = consume_portable_user_notice(startup_mode.app_dir)
+        except UpdateError:
+            pass  # Never consume a notice from a replacement directory.
+    elif not notice_code and sys.platform != "win32" and getattr(sys, "frozen", False):
+        from pathlib import Path
+        notice_code = consume_portable_user_notice(Path(sys.executable).resolve().parent)
+    if notice_code:
+        QTimer.singleShot(0, lambda code=notice_code: window.show_update_notice(code))
     return app.exec()
 

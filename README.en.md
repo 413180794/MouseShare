@@ -6,9 +6,11 @@ Share a keyboard, mouse, clipboard and files between **Windows, macOS and Linux 
 
 [Download](https://github.com/413180794/MouseShare/releases) · [Builds](https://github.com/413180794/MouseShare/actions) · [Acceptance checklist](docs/ACCEPTANCE.md)
 
-**The current public preview is v0.7.4.** The v0.7.5 source fixes missed Windows edge crossings on the first sample or while pushing against a clamped edge. Its candidate packages remain in a release draft while GitHub's aggregate build status is being reconciled. See the [acceptance record](docs/ACCEPTANCE.md#v075-windows-碰边漏触发离开后重试才生效).
+**MouseShare 0.7.12** · [Release notes and Windows upgrade instructions](docs/RELEASE.md)
 
-The local v0.7.10 candidate briefly coalesces one-point movement while typing on the receiving Mac and places remote clicks at their ordered pointer coordinates. [Mac receiver cursor checks](docs/ACCEPTANCE.md#mac-receiver-cursor).
+Cross-screen macros are free. Open **Cross-screen macros** on both devices. Choose a paired device, add left or right arrow keys or waits, then select **Request run**. For each run, the recipient has 30 seconds to select **Allow once and select window** and left-click the target window with a local mouse. Press Esc to stop. Plans have up to 16 steps at least 0.6 seconds apart. Older clients can still use normal sharing.
+
+MouseShare checks GitHub Releases for stable updates on startup by default. You can also check from the tray menu.
 
 Automated tests cover authenticated two/three-node TLS peers and ownership recovery. Real desktop interaction, OS permissions and individual games require acceptance on your devices. Linux is tested with isolated Xvfb displays; no physical Linux computer was available.
 
@@ -22,12 +24,12 @@ The app supports **English and Simplified Chinese** on Windows, macOS and Linux.
 
 | Platform | Package | Installation |
 | --- | --- | --- |
-| Windows 10/11 x64 | `MouseShare-0.7.4-Windows-x64-Setup.exe` | Run Setup; retain private-LAN firewall rules |
-| Windows portable | `MouseShare-0.7.4-Windows-x64-portable.zip` | Extract everything and run `MouseShare.exe` |
-| Apple Silicon, macOS 13+ | `MouseShare-0.7.4-macOS-arm64.dmg` | Drag the app into Applications |
-| Intel, macOS 13+ | `MouseShare-0.7.4-macOS-x86_64.dmg` | Drag the app into Applications |
-| Linux x64, Ubuntu 22.04+ / Debian 12+ | `MouseShare-0.7.4-Linux-x64.deb` or `.tar.gz` | `sudo apt install ./package.deb`; or extract the portable archive |
-| Linux ARM64, Ubuntu 24.04+ / Debian 13+ | `MouseShare-0.7.4-Linux-arm64.deb` or `.tar.gz` | Same as above |
+| Windows 10/11 x64 | `MouseShare-0.7.12-Windows-x64-Setup.exe` | Run Setup; retain private-LAN firewall rules |
+| Windows portable | `MouseShare-0.7.12-Windows-x64-portable.zip` | Extract everything and run `MouseShare.exe` |
+| Apple Silicon, macOS 13+ | `MouseShare-0.7.12-macOS-arm64.dmg` | Drag the app into Applications |
+| Intel, macOS 13+ | `MouseShare-0.7.12-macOS-x86_64.dmg` | Drag the app into Applications |
+| Linux x64, Ubuntu 22.04+ / Debian 12+ | `MouseShare-0.7.12-Linux-x64.deb` or `.tar.gz` | `sudo apt install ./package.deb`; or extract the portable archive |
+| Linux ARM64, Ubuntu 24.04+ / Debian 13+ | `MouseShare-0.7.12-Linux-arm64.deb` or `.tar.gz` | Same as above |
 
 Packages include Python and Qt. Linux still requires X11/Qt system libraries; the DEB declares these dependencies. The portable archive includes a user-level `install.sh` that adds a menu entry and preserves older version directories. See [Linux instructions](docs/INSTALL-Linux.txt).
 
@@ -50,7 +52,7 @@ The first launch opens a guide when permissions are missing. Open it later from 
 2. **Input Monitoring** allows it to read physical input for forwarding.
 3. Allow **Local Network** when prompted, and allow inbound connections if your Mac firewall requires it.
 
-Enable MouseShare in System Settings → Privacy & Security. Use `+` to add `/Applications/MouseShare.app` if missing. Complete OS authentication yourself, and quit/reopen if macOS asks. Replacing an ad hoc signed preview may require refreshing these grants.
+Enable MouseShare in System Settings → Privacy & Security. Use `+` to add `/Applications/MouseShare.app` if missing. Complete OS authentication yourself, and quit/reopen if macOS asks. Replacing an ad hoc signed app may require refreshing these grants.
 
 ![Permission guide with sample states](docs/permissions.en.png)
 

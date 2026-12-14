@@ -1,7 +1,7 @@
-MouseShare 0.7.11 — macOS 13+（Apple Silicon / Intel 请下载对应架构）
+MouseShare 0.7.12 — macOS 13+（Apple Silicon / Intel 请下载对应架构）
 
 1. 打开 DMG，把 MouseShare 拖到 Applications（应用程序）。
-2. 从应用程序启动 MouseShare。本预览版使用本机签名，尚无 Apple 开发者公证。
+2. 从应用程序启动 MouseShare。本版本使用本机签名，尚无 Apple 开发者公证。
    如果 macOS 拦截，先尝试打开，再到「系统设置 → 隐私与安全性」点击「仍要打开」。
    请核对安装包来源和随包提供的 SHA-256。
 3. 首次启动缺少权限时会打开向导；也可点击首页「设置键鼠权限」或侧栏「系统权限」。
@@ -42,3 +42,8 @@ English quick start
    You can type on the receiving Mac. Use its mouse or trackpad to reclaim the pointer.
 6. Choose Preferences > Local preferences > Language for English or Simplified Chinese.
 Read the full English guide: https://github.com/413180794/MouseShare/blob/main/README.en.md
+
+MouseShare checks GitHub Releases for stable updates at startup by default.
+Cross-screen macros require both devices to support the feature. Approve each run
+on the receiving device and left-click the target window within 30 seconds.
+Press Esc to stop.

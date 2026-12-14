@@ -255,3 +255,41 @@ def test_remote_pointer_is_stable_while_typing_and_updates_on_changes(window, mo
     ring.refresh()
     assert not ring.isVisible()
     window.demo = True
+
+
+def test_macro_panel_older_and_compatible_peers(window, app, monkeypatch):
+    from types import SimpleNamespace
+    from mouseshare.macro_engine import FEATURE
+
+    panel = window.macros
+    window.stack.setCurrentIndex(5)
+    window.show()
+    app.processEvents()
+    assert window.nav_group.button(5).text() == "跨屏宏"
+    assert panel.editor.isVisible() and not panel.approve.isVisible()
+    session = SimpleNamespace(connected=True, peer_name="Peer", peer_features=["sharing-v1"])
+    monkeypatch.setattr(window.network, "peer_session", lambda peer: session)
+    panel.edit("L")
+    assert panel.compatibility.isVisible() and not panel.send.isEnabled()
+    assert panel.target.count() == 0
+    session.peer_features.append(FEATURE)
+    panel.refresh_peers()
+    assert not panel.compatibility.isVisible() and panel.target.currentIndex() == -1
+    panel.target.setCurrentIndex(0)
+    assert panel.send.isEnabled()
+    for _ in range(20):
+        panel.edit(".")
+    assert len(panel.plan) == 16
+    panel.send.click()
+    event = window.engine.events.pop()
+    assert event["action"] == "macro_offer" and event["session"] is session
+    assert event["plan"] == "L" + "." * 15
+    window.engine_event(dict(type="macro_status", text="←", request="one", approve=True))
+    assert panel.approve.isVisible() and panel.approve.text() == "仅允许这一次，去选窗口"
+    assert not panel.editor.isEnabled() and panel.stop.isEnabled()
+    panel.approve.click()
+    event = window.engine.events.pop()
+    assert event["action"] == "macro_approve" and event["request"] == "one"
+    assert not panel.approve.isEnabled()
+    panel.stop.click()
+    assert window.engine.events.pop()["action"] == "macro_stop"

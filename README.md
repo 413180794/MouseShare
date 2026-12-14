@@ -6,9 +6,11 @@ Windows / macOS / Linux（X11）局域网鼠标键盘、剪贴板和文件共享
 
 [下载安装包](https://github.com/413180794/MouseShare/releases) · [构建记录](https://github.com/413180794/MouseShare/actions) · [双机验收清单](docs/ACCEPTANCE.md)
 
-**当前公开预览版为 v0.7.4。** v0.7.5 源码已修复 Windows 首次碰边／持续顶边漏触发，候选安装包处于发布草稿；GitHub 构建聚合状态核对完成后才能公开。详见[验收记录](docs/ACCEPTANCE.md#v075-windows-碰边漏触发离开后重试才生效)。
+**MouseShare 0.7.12** · [更新说明与 Windows 升级指南](docs/RELEASE.md)
 
-本地 v0.7.10 候选在 Mac 本地打字后暂缓一个逻辑点内的微移，并让远端点击使用对应移动的坐标。[Mac 本地键盘与指针验收](docs/ACCEPTANCE.md#mac-receiver-cursor)。
+跨屏宏免费开放。两端打开「跨屏宏」，选择已配对的设备，添加方向键或等待，点击「请求执行」。接收端需在 30 秒内点击「仅允许这一次，去选窗口」，再用本机鼠标左键单击目标窗口。按 Esc 可停止。每次请求最多 16 步，间隔至少 0.6 秒。旧版仍可使用常规共享。
+
+启动时默认自动检查 GitHub Releases 正式版，也可从托盘选择「检查更新」。
 
 自动测试覆盖真实 TLS 双端／三端通信和控制状态机；真实桌面交互、系统授权及具体游戏环境仍需按验收清单确认。Linux 暂无实体电脑验收，CI 使用隔离 Xvfb 验证。
 
@@ -22,16 +24,16 @@ Windows、macOS 和 Linux 均支持简体中文与英文。首次启动跟随系
 
 | 电脑 | 下载文件 | 安装方式 |
 | --- | --- | --- |
-| Windows 10/11 x64 | `MouseShare-0.7.4-Windows-x64-Setup.exe` | 运行安装程序，保留专用网络防火墙规则 |
-| Apple Silicon Mac，macOS 13+ | `MouseShare-0.7.4-macOS-arm64.dmg` | 打开 DMG，拖入「应用程序」 |
-| Intel Mac，macOS 13+ | `MouseShare-0.7.4-macOS-x86_64.dmg` | 打开 DMG，拖入「应用程序」 |
-| Linux x64，Ubuntu 22.04+ / Debian 12+ | `MouseShare-0.7.4-Linux-x64.deb` 或 `.tar.gz` | `sudo apt install ./文件名.deb`；便携包解压运行 |
-| Linux ARM64，Ubuntu 24.04+ / Debian 13+ | `MouseShare-0.7.4-Linux-arm64.deb` 或 `.tar.gz` | 同上 |
-| Windows 便携版 | `MouseShare-0.7.4-Windows-x64-portable.zip` | 完整解压后运行 `MouseShare.exe` |
+| Windows 10/11 x64 | `MouseShare-0.7.12-Windows-x64-Setup.exe` | 运行安装程序，保留专用网络防火墙规则 |
+| Apple Silicon Mac，macOS 13+ | `MouseShare-0.7.12-macOS-arm64.dmg` | 打开 DMG，拖入「应用程序」 |
+| Intel Mac，macOS 13+ | `MouseShare-0.7.12-macOS-x86_64.dmg` | 打开 DMG，拖入「应用程序」 |
+| Linux x64，Ubuntu 22.04+ / Debian 12+ | `MouseShare-0.7.12-Linux-x64.deb` 或 `.tar.gz` | `sudo apt install ./文件名.deb`；便携包解压运行 |
+| Linux ARM64，Ubuntu 24.04+ / Debian 13+ | `MouseShare-0.7.12-Linux-arm64.deb` 或 `.tar.gz` | 同上 |
+| Windows 便携版 | `MouseShare-0.7.12-Windows-x64-portable.zip` | 完整解压后运行 `MouseShare.exe` |
 
 所有包都包含运行依赖，使用者无需安装 Python。Windows 安装程序仅在安装及添加防火墙规则时请求管理员权限，应用以普通用户身份运行。
 
-预览版尚无商业代码签名／Apple 公证。请核对下载来源及 Release 中 `SHA256SUMS.txt`：Windows 可用 `Get-FileHash 文件名 -Algorithm SHA256`，Mac 可用 `shasum -a 256 文件名`。Windows SmartScreen 显示未知发布者时，可查看「更多信息」；macOS 拦截时，先尝试启动，再到「系统设置 → 隐私与安全性」查看「仍要打开」。保留系统安全功能。
+安装包尚无商业代码签名／Apple 公证。请核对下载来源及 Release 中 `SHA256SUMS.txt`：Windows 可用 `Get-FileHash 文件名 -Algorithm SHA256`，Mac 可用 `shasum -a 256 文件名`。Windows SmartScreen 显示未知发布者时，可查看「更多信息」；macOS 拦截时，先尝试启动，再到「系统设置 → 隐私与安全性」查看「仍要打开」。保留系统安全功能。
 
 macOS 首次运行缺少权限时，会显示设置向导；也可点击首页「设置键鼠权限」或侧栏「系统权限」。向导分两步显示状态，并提供原生授权请求及对应系统设置入口：
 
@@ -39,7 +41,7 @@ macOS 首次运行缺少权限时，会显示设置向导；也可点击首页�
 2. **输入监控**：允许捕获实体鼠标键盘。
 3. **本地网络**：系统询问时允许；启用防火墙的 Mac 还需允许入站连接。
 
-在系统设置中找到 MouseShare，打开开关；列表中没有时点击「＋」，选择「应用程序」中的 MouseShare.app。系统要求重新启动时，按提示退出并重新打开。返回向导后会自动检查，也可点击「重新检查」。系统验证需要由电脑使用者完成。每次替换未经开发者签名的预览版，macOS 可能要求重新授权。
+在系统设置中找到 MouseShare，打开开关；列表中没有时点击「＋」，选择「应用程序」中的 MouseShare.app。系统要求重新启动时，按提示退出并重新打开。返回向导后会自动检查，也可点击「重新检查」。系统验证需要由电脑使用者完成。每次替换未经开发者签名的应用，macOS 可能要求重新授权。
 
 ![Mac 权限向导，权限状态为演示数据](docs/permissions.png)
 
@@ -152,7 +154,7 @@ python -m mouseshare
 python scripts/build.py
 ```
 
-Windows 构建需安装 Inno Setup 6；Mac 构建需命令行开发工具和 `iconutil`；Linux 使用 `dpkg-deb` 并安装 X11／Qt 系统库。必须在对应操作系统及架构构建。GitHub Actions 自动测试、生成 Windows Setup／ZIP 和两种架构的 Mac DMG、两种 Linux 架构的 DEB／tar.gz、运行打包程序的依赖检查；推送 `v*` 标签后发布预览版及 SHA-256。
+Windows 构建需安装 Inno Setup 6；Mac 构建需命令行开发工具和 `iconutil`；Linux 使用 `dpkg-deb` 并安装 X11／Qt 系统库。必须在对应操作系统及架构构建。GitHub Actions 自动测试、生成 Windows Setup／ZIP 和两种架构的 Mac DMG、两种 Linux 架构的 DEB／tar.gz、运行打包程序的依赖检查；推送 `v*` 标签后生成含 SHA-256 清单的草稿，经核验后发布。
 
 目录：`mouseshare/engine.py` 管理输入所有权与游戏模式，`network.py` 管理发现／TLS／心跳，`security.py` 管理配对身份，`input/` 实现 Win32、Quartz 和 XInput2／XTEST 接口，`app.py` 提供控制界面。
 

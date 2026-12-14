@@ -274,10 +274,20 @@ class BaseBackend:
                 self.passthrough_suppressed_keys.setdefault(match, {"payload_seen": True})
             self.forwarded_injected({"type": "key", "key": key, "down": True})
 
+    def text_unit(self, unit):
+        """Inject one UTF-16 unit. Platforms without a text path ignore it."""
+        return None
+
     def forwarded_injected(self, event):
         if not (self.captured and self.forward_injected):
             return False
-        if event["type"] == "key":
+        if event["type"] == "text":
+            # Unicode is a payload: modifiers held back for a following chord go out first.
+            if self.deferred_downs or self.pending_restores:
+                self.flush_macro_modifiers()
+            for entry in self.passthrough_suppressed_keys.values():
+                entry["payload_seen"] = True
+        elif event["type"] == "key":
             key, down = event["key"], event["down"]
             if 224 <= key <= 231 and down and key in self.forwarded_keys:
                 return True
@@ -351,6 +361,9 @@ class BaseBackend:
     def active_modifiers(self):
         """Return currently held physical modifier HID codes (224..231)."""
         return sorted(key for key in self.keys if key in MODIFIERS)
+
+    def macro_modifiers_held(self):
+        return bool(self.active_modifiers())
 
     def sync_modifiers(self, modifiers):
         """Reset any lingering injected keys and align receiver modifiers on entry."""

@@ -13,6 +13,7 @@ from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.asymmetric import ec
 
 from .pointer_trace import trace
+from .macro_engine import FEATURE as MACRO_FEATURE, valid_macro
 from .i18n import tr
 from .protocol import (
     DISCOVERY_PORT,
@@ -27,6 +28,16 @@ from .protocol import (
     valid_input,
 )
 from .security import check_hello, pairing_code, transcript, unb64
+
+
+def input_features(platform_name=None):
+    """Features advertised at pairing. Text injection exists only on Windows."""
+    name = platform.system() if platform_name is None else platform_name
+    features = ["sharing-v1", "multi-v1", "layout-v1", "file-offer-v1", "monitors-v1",
+                "edge-input-v1", MACRO_FEATURE]
+    if name == "Windows":
+        features.append("text-input-v1")
+    return features
 
 
 def recv_exact(sock, size):
@@ -131,6 +142,7 @@ class Session:
         self.connected = False
         self.lane, self.work = lane, work
         self.peer_features, self.peer_port = [], INPUT_PORT
+        self.peer_os = ""
         self.peer_screen, self.control_session = {}, None
         self.wake_read = self.wake_write = None
 
@@ -166,9 +178,9 @@ class Session:
 
     def authenticate(self):
         local = self.owner.identity.hello(self.owner.settings.get("name"))
-        local.update(features=["sharing-v1", "multi-v1", "layout-v1", "file-offer-v1", "monitors-v1",
-                               "edge-input-v1"],
-                     port=self.owner.port, screen=self.owner.screen_provider())
+        local.update(features=input_features(),
+                     port=self.owner.port, screen=self.owner.screen_provider(),
+                     os=platform.system())
         # Commit before revealing either random nonce. This prevents a middleman
         # choosing its nonce after seeing the other side's SAS input.
         commitment = hashlib.sha256(frame(local)).hexdigest()
@@ -191,6 +203,8 @@ class Session:
         from .displays import validate_screen
         self.peer_screen = validate_screen(self.peer_screen)
         self.peer_features = remote.get("features", []) if isinstance(remote.get("features"), list) else []
+        remote_os = remote.get("os")
+        self.peer_os = remote_os if remote_os in {"Windows", "Darwin", "Linux"} else ""
         self.peer_port = remote.get("port", INPUT_PORT)
         if type(self.peer_port) is not int or not 1 <= self.peer_port <= 65535:
             raise ProtocolError("Invalid peer port")
@@ -298,7 +312,8 @@ class Session:
                 if not raw:
                     raise ConnectionError("Peer disconnected")
                 for message in parser.feed(raw):
-                    if not valid_input(message):
+                    if not valid_input(message) and not (
+                            MACRO_FEATURE in self.peer_features and valid_macro(message)):
                         raise ProtocolError("Invalid input message")
                     last_rx = time.monotonic()
                     if message["type"] in {"ping", "pong"}:

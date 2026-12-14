@@ -1,5 +1,5 @@
 #define AppName "MouseShare"
-#define AppVersion "0.7.11"
+#define AppVersion "0.7.12"
 #define SourceDir "..\dist\MouseShare"
 
 [Setup]
@@ -54,7 +54,24 @@ Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=
 Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=""MouseShare LAN UDP"""; Flags: runhidden
 
 [Registry]
-Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueName: "MouseShare"; Flags: uninsdeletevalue
+; The shared HKCU Run value is not deleted here. CurUninstallStepChanged removes
+; Run\MouseShare only when this copy owns that command. A portable copy registers
+; MouseSharePortable instead, which an old uninstall log does not name.
 Root: HKCU; Subkey: "Software\Classes\Directory\Background\shell\MouseSharePaste"; Flags: dontcreatekey uninsdeletekey
 Root: HKCU; Subkey: "Software\Classes\Directory\shell\MouseSharePaste"; Flags: dontcreatekey uninsdeletekey
 
+[Code]
+procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+var
+  ResultCode: Integer;
+  AppDir, ExePath: String;
+begin
+  // Files are still on disk. A missing program or a rejected command must not stop uninstall.
+  if CurUninstallStep <> usUninstall then
+    Exit;
+  AppDir := ExpandConstant('{app}');
+  ExePath := AppDir + '\MouseShare.exe';
+  if not FileExists(ExePath) then
+    Exit;
+  Exec(ExePath, '--release-owned-login-startup', AppDir, SW_HIDE, ewWaitUntilTerminated, ResultCode);
+end;

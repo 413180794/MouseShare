@@ -14,6 +14,8 @@ from .keymap import (
     WIN_VK_ZERO_SCAN_NAV,
     decode_windows_key,
     is_altgr_fake_ctrl,
+    packet_hook_action,
+    unicode_key_inputs,
 )
 from .windows_cursor import WindowsCursorShield
 
@@ -221,6 +223,9 @@ class WindowsBackend(BaseBackend):
         self._dual_delivered_ctrl = False
         # Open from a Win/Alt trigger release until the next click, wheel or key other than a Ctrl mask.
         self._ctrl_mask_window = False
+        # Physical VKs whose key-down has been seen and not yet released.
+        # Auto-repeat is another down with no up between, so it stays in this set.
+        self._phys_down = set()
 
     def cursor_hidden(self, hidden):
         self._cursor_shield.set_enabled(hidden)
@@ -469,6 +474,12 @@ class WindowsBackend(BaseBackend):
                     self.last = (data.pt.x, data.pt.y)
                 return U.CallNextHookEx(None, code, msg, pointer)
             injected = bool(data.flags & 0x03)
+            # Button-up, move and wheel must not end a text-cancel guard.
+            # Only a physical button press means the user took over.
+            if not injected and msg in (0x0201, 0x0204, 0x0207, 0x020B):
+                owner = self._text_owner()
+                if owner is not None:
+                    owner.end_local_text_hold()
             if injected and not (self.captured and self.forward_injected):
                 return U.CallNextHookEx(None, code, msg, pointer)
             x, y = data.pt.x, data.pt.y
@@ -611,6 +622,41 @@ class WindowsBackend(BaseBackend):
             return None if 230 in self.passthrough_keys else 230
         return None if 226 in self.passthrough_keys else 226
 
+    def _text_owner(self):
+        owner = getattr(self.emit, "__self__", None)
+        if owner is not None and hasattr(owner, "text_overflow_hold"):
+            return owner
+        return None
+
+    def _text_guard(self, injected, vk, scan, down):
+        """Drop injected text a cancelled share is still emitting.
+
+        A physical key-up, including the trigger release, does not end the guard.
+        A new physical key press does. Auto-repeat of a key already in _phys_down
+        does not: the macro trigger is often still held when the cancel happens.
+        If that key-up is lost, only the next down of the same VK fails to end
+        the guard, and the original deadline still does. Injected non-text keys
+        are not swallowed and do not end the guard. Code units are not logged.
+        """
+        owner = self._text_owner()
+        if owner is None:
+            return None
+        action, unit = packet_hook_action(vk, scan, down)
+        if not injected:
+            if not down:
+                self._phys_down.discard(vk)
+            elif vk not in self._phys_down:
+                self._phys_down.add(vk)
+                owner.end_local_text_hold()
+            return None
+        if action in {"text", "swallow"} and owner.swallow_cancelled_text(action, unit):
+            return "drop"
+        if action == "swallow":
+            return owner.take_cancelled_up()
+        if action == "text" and owner._text_cancel_low:
+            return owner.take_cancelled_low(unit)
+        return None
+
     def key_proc(self, code, msg, pointer):
         if code >= 0:
             try:
@@ -618,6 +664,8 @@ class WindowsBackend(BaseBackend):
                 if data.dwExtraInfo != MARKER:
                     injected = bool(data.flags & 0x12)
                     down = msg in (0x0100, 0x0104)
+                    if self._text_guard(injected, data.vkCode, data.scanCode, down) == "drop":
+                        return 1
                     if not injected:
                         self._ctrl_mask_window = False
                     if not injected or (self.captured and self.forward_injected):
@@ -630,6 +678,22 @@ class WindowsBackend(BaseBackend):
                         if injected:
                             if key != 224 and data.vkCode not in MENU_MASK_VKS:
                                 self._ctrl_mask_window = False
+                            action, unit = packet_hook_action(data.vkCode, data.scanCode, down)
+                            if action == "text" and self.forwarded_injected({"type": "text", "unit": unit}):
+                                # Log as other: the unit is the character and must not be recorded.
+                                owner = self._text_owner()
+                                unsupported = owner is not None and owner.text_forward_supported() is False
+                                self._log_key(
+                                    "dropped_text_unsupported" if unsupported else "forwarded_injected",
+                                    msg, data, injected, down, None)
+                                return 1
+                            if action == "text":
+                                owner = self._text_owner()
+                                if owner is not None and owner.swallow_cancelled_text("text", unit):
+                                    return 1
+                            if action == "swallow":
+                                self._log_key("swallowed_unmapped_injected", msg, data, injected, down, None)
+                                return 1
                             route = self.passthrough_injected(event) if event else None
                             if route == "local":
                                 self._log_key("passthrough_injected", msg, data, injected, down, key)
@@ -688,6 +752,15 @@ class WindowsBackend(BaseBackend):
                               0, 0x8000 | 0x4000 | 0x2000 | 0x0001, 0, MARKER)
         self.send(value)
 
+    def text_unit(self, unit):
+        if type(unit) is not int or not 0 <= unit <= 0xFFFF:
+            return
+        with self.inject_lock:
+            for vk, scan, flags in unicode_key_inputs(unit):
+                value = Input(type=1)
+                value.ki = KeyInput(vk, scan, flags, 0, MARKER)
+                self.send(value)
+
     def key(self, key, down):
         scan = HID_TO_WIN.get(key)
         if scan is None:
@@ -712,13 +785,18 @@ class WindowsBackend(BaseBackend):
         for key in tuple(self.keys):
             vk = self._hid_to_vk(key)
             if vk and not (U.GetAsyncKeyState(vk) & 0x8000):
+                self._phys_down.discard(vk)
                 self.recovered_releases += 1
                 self.physical({"type": "key", "key": key, "down": False})
         for button in tuple(self.buttons):
             vk = BUTTON_VKS.get(button)
             if vk and not (U.GetAsyncKeyState(vk) & 0x8000):
                 self.recovered_releases += 1
-                self.physical({"type": "button", "button": button, "down": False})
+                self.physical({"type": "button", "button": button, "down": False, "_synthetic": True})
+
+    def macro_modifiers_held(self):
+        # Include triggers that normal edge handoff deliberately leaves local.
+        return any(U.GetAsyncKeyState(vk) & 0x8000 for _, vk in MODIFIER_VKS)
 
     def active_modifiers(self):
         active = []

@@ -1,11 +1,11 @@
-MouseShare 0.7.11 — Linux
+MouseShare 0.7.12 — Linux
 
 x64: Ubuntu 22.04+ / Debian 12+ (glibc 2.35+).
 ARM64: Ubuntu 24.04+ / Debian 13+ (glibc 2.39+).
 Use an X11 desktop for full input sharing.
 
 Recommended installation:
-  sudo apt install ./MouseShare-0.7.11-Linux-x64.deb
+  sudo apt install ./MouseShare-0.7.12-Linux-x64.deb
   ARM64: replace x64 with arm64.
 
 Portable archive:
@@ -34,8 +34,12 @@ X11 keyboards use the standard evdev/XKB physical keycode layout. Relative mice
 and standard mouse wheels are covered; other layouts, tablet and gaming drivers
 need device-specific acceptance.
 
-This is a preview. No physical Linux computer was available for this release;
 CI exercises input and file/clipboard behavior in isolated Xvfb sessions.
 
 Language: English and Simplified Chinese. Choose Preferences > Local preferences > Language.
 The initial language follows your system locale; switching is immediate and remembered.
+
+MouseShare checks GitHub Releases for stable updates at startup by default.
+Cross-screen macros require both devices to support the feature. Approve each run
+on the receiving device and left-click the target window within 30 seconds.
+Press Esc to stop.
