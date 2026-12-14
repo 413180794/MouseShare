@@ -115,10 +115,10 @@ def test_packaging_flag_matches_the_updater_and_ignores_install_txt(reg, win, tm
     assert startup.split_command_line(stored[0]) == [str(exe), "--minimized"]
     assert "鼠标 共享" in stored[0]
     assert stored[0].startswith('"')
-    quoted = tmp_path / '引号"目录 中文'
-    quoted.mkdir()
-    quoted_exe = quoted / "MouseShare.exe"
-    quoted_exe.write_bytes(b"portable")
+    quoted_exe = _real_exe(tmp_path, "O'Brien 目录 中文")
+    assert detect_install_mode(
+        platform_name="win32", frozen=True, executable=quoted_exe).kind == "windows_portable"
+    assert startup._proven_portable(str(quoted_exe)) is True
     monkeypatch.setattr(startup.sys, "executable", str(quoted_exe), raising=False)
     reg.values.clear()
     startup.set_enabled(True)
@@ -140,6 +140,23 @@ def test_packaging_flag_matches_the_updater_and_ignores_install_txt(reg, win, tm
         startup.set_enabled(True)
         assert _named(reg, NAME)[0] == _command(str(install), "--minimized")
         assert _named(reg, startup.PORTABLE_RUN_VALUE) is None
+
+
+def test_embedded_double_quote_round_trips_in_a_synthetic_login_command(reg, win, monkeypatch):
+    # A literal double quote is valid command-line data but cannot name a Windows directory.
+    _windows_portable(monkeypatch)
+    exe = r'C:\桌面\引号"目录 中文\MouseShare.exe'
+    monkeypatch.setattr(startup.sys, "executable", exe)
+    startup.set_enabled(True)
+    stored = _named(reg, startup.PORTABLE_RUN_VALUE)
+    assert stored == (r'"C:\桌面\引号\"目录 中文\MouseShare.exe" --minimized', reg.REG_SZ)
+    assert startup.split_command_line(stored[0]) == [exe, "--minimized"]
+    assert startup.is_enabled() is True
+    startup.set_enabled(True)
+    assert _named(reg, startup.PORTABLE_RUN_VALUE) == stored
+    startup.set_enabled(False)
+    assert _named(reg, startup.PORTABLE_RUN_VALUE) is None
+    assert startup.is_enabled() is False
 
 
 def test_unreadable_packaging_directory_keeps_the_shared_name(reg, win, tmp_path, monkeypatch):

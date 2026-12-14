@@ -423,7 +423,7 @@ def test_uninstall_flag_returns_before_startup(reg, monkeypatch):
 def test_installer_script_no_longer_deletes_by_name():
     text = (ROOT / "packaging" / "windows.iss").read_text(encoding="utf-8")
     code = text.split("[Code]", 1)[1]
-    assert '#define AppVersion "0.7.12"' in text
+    assert '#define AppVersion "0.7.13"' in text
     assert "PrivilegesRequired=admin" in text
     assert "uninsdeletevalue" not in text
     assert "UninstallLogMode" not in text

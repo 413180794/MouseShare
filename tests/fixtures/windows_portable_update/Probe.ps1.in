@@ -21,7 +21,7 @@ $names = @('张 三','JaneDoe','Jane Doe','张三','张  三  甲','JaneDoe','�
 for ($i = 0; $i -lt $names.Count; $i++) {
   $env:CASE_ID = 'q' + $i.ToString('D2')
   $env:LOCALAPPDATA = "$root\Users\" + $names[$i] + "\AppData\Local"
-  $receipt = "$env:LOCALAPPDATA\MouseShare\updates\0.7.12\handoff"
+  $receipt = "$env:LOCALAPPDATA\MouseShare\updates\0.7.13\handoff"
   $round = '0123456789abcdef0123456789abcdef'
   $work = if ($i -lt 5) { "$root\work" } else { "$root\Work Space 中文" }
   [void][IO.Directory]::CreateDirectory($receipt)

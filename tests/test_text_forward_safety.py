@@ -117,7 +117,9 @@ def test_notice_is_once_per_share_and_visible(tmp_path):
 
     app = QApplication.instance() or QApplication([])
     apply_theme(app)
-    window = MainWindow(Settings(tmp_path / 'ui'), Identity(tmp_path / 'ui'), demo=True)
+    settings = Settings(tmp_path / 'ui')
+    settings.set(language='zh_CN')
+    window = MainWindow(settings, Identity(settings.directory), demo=True)
     try:
         state = dict(state='sending', ready=True, connected=True, peer_name='Peer', peer_available=True,
                      game=False, manual_game=False, auto_reason='', paused=False, error='',
@@ -957,7 +959,9 @@ def test_hook_blocks_residual_text_across_deadline_and_peers(tmp_path):
 def test_cancel_notice_does_not_cover_a_higher_priority_notice(tmp_path):
     app = QApplication.instance() or QApplication([])
     apply_theme(app)
-    window = MainWindow(Settings(tmp_path), Identity(tmp_path), demo=True)
+    settings = Settings(tmp_path)
+    settings.set(language='zh_CN')
+    window = MainWindow(settings, Identity(settings.directory), demo=True)
     base = dict(state='local', ready=True, connected=True, peer_name='Peer', peer_available=True,
                 game=False, manual_game=False, auto_reason='', paused=False, error='',
                 system_blocked=False, elevated=False, elevated_foreground='')
