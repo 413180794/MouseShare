@@ -22,6 +22,10 @@ _SCRIPTS = {".bat", ".cmd", ".com", ".ps1", ".vbs", ".js", ".sh", ".py", ".pl", 
 _LOG = logging.getLogger(__name__)
 _POOL = ThreadPoolExecutor(max_workers=1, thread_name_prefix="remote-action")
 _SLOTS = threading.BoundedSemaphore(8)
+_SAFE_LINK_FLAGS = (
+    0x01 | 0x02 | 0x04 | 0x08 | 0x10 | 0x40 | 0x80
+    | 0x40000 | 0x80000 | 0x100000 | 0x200000 | 0x400000 | 0x01000000
+)
 
 
 def _text(value):
@@ -60,9 +64,9 @@ def _shortcut_target(path):
             or data[4:20] != bytes.fromhex("0114020000000000c000000000000046")):
         return ""
     flags = int.from_bytes(data[20:24], "little")
-    # Only LinkTargetIDList, LinkInfo, Name and IsUnicode. Ignore all metadata
-    # except LinkInfo, whose local drive and executable are checked separately.
-    if not flags & 2 or flags & ~0x87:
+    # Desktop links may carry relative paths, working directories, icons and
+    # tracking metadata. Ignore them and use only the required local LinkInfo.
+    if not flags & 2 or flags & ~_SAFE_LINK_FLAGS:
         return ""
     offset = 76
     if flags & 1:

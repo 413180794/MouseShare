@@ -112,14 +112,29 @@ def shortcut_bytes(target=r"C:\Program Files\App.exe", flags=0, *, wide=False):
         extra = struct.pack("<II", offset + len(paths), offset + len(paths) + len(unicode))
         paths += unicode + b"\0\0"
     info = struct.pack("<7I", offset + len(paths), header_size, 1, header_size, offset, 0, offset + len(base))
-    return header + id_list + info + extra + volume + paths + bytes(4)
+    # StringData following LinkInfo must never supply a target or working directory.
+    fields = [(0x04, "Desktop App"), (0x08, r"..\Other.exe"), (0x10, r"C:\Other"),
+              (0x40, r"C:\Icons\Other.ico")]
+    strings = b"".join(struct.pack("<H", len(text)) + text.encode("utf-16-le")
+                       for bit, text in fields if flags & bit)
+    return header + id_list + info + extra + volume + paths + strings + bytes(4)
 
 
-@pytest.mark.parametrize("flags", [8, 0x10, 0x20, 0x40, 0x200, 0x1000, 0x2000, 0x4000,
-                                   0x20000, 0x800000, 0x02000000, 0x80000000])
+@pytest.mark.parametrize("flags", [
+    0x20, 0x100, 0x200, 0x400, 0x800, 0x1000, 0x2000, 0x4000, 0x8000, 0x10000, 0x20000,
+    0x800000, 0x02000000, 0x04000000, 0x08000000, 0x10000000, 0x20000000, 0x40000000, 0x80000000,
+])
 def test_shortcut_rejects_unsafe_flags(tmp_path, flags):
     path = tmp_path / "Test.lnk"
     path.write_bytes(shortcut_bytes(flags=flags))
+    assert actions._shortcut_target(path) == ""
+
+
+def test_shortcut_still_requires_link_info(tmp_path):
+    path = tmp_path / "Desktop.lnk"
+    data = bytearray(shortcut_bytes(flags=0x08 | 0x10 | 0x40 | 0x80000))
+    data[20] &= ~0x02
+    path.write_bytes(data)
     assert actions._shortcut_target(path) == ""
 
 
@@ -177,10 +192,15 @@ def test_windows_local_drive_and_shortcut_destinations(windows_files):
     assert not actions.valid_target("launch_app", "C:relative.exe")
 
 
-def test_shortcut_launch_uses_only_authorized_exe(monkeypatch, windows_files):
+@pytest.mark.parametrize(("flags", "wide"), [
+    (0, False),
+    (0x08 | 0x10 | 0x40 | 0x80000, False),
+    (0x04 | 0x08 | 0x10 | 0x40 | 0x40000 | 0x80000 | 0x100000 | 0x200000 | 0x400000 | 0x01000000, True),
+], ids=["minimal", "desktop", "desktop-with-tracking"])
+def test_shortcut_launch_uses_only_authorized_exe(monkeypatch, windows_files, flags, wide):
     popen = Mock()
     monkeypatch.setattr(actions.subprocess, "Popen", popen)
-    windows_files.write_bytes(shortcut_bytes())
+    windows_files.write_bytes(shortcut_bytes(flags=flags, wide=wide))
     raw = rule(action_type="launch_app", target=r"C:\Demo.lnk")
     saved = actions.normalize_rule(raw)
     assert saved["target"] == r"C:\Program Files\App.exe"
