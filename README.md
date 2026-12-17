@@ -6,7 +6,9 @@ Windows / macOS / Linux（X11）局域网鼠标键盘、剪贴板和文件共享
 
 [下载安装包](https://github.com/413180794/MouseShare/releases) · [构建记录](https://github.com/413180794/MouseShare/actions) · [双机验收清单](docs/ACCEPTANCE.md)
 
-**MouseShare 0.7.13** · [更新说明与 Windows 升级指南](docs/RELEASE.md)
+**MouseShare 0.7.14** · [更新说明与 Windows 升级指南](docs/RELEASE.md)
+
+新增「远程快捷动作」，默认关闭。在被控电脑上用本机键鼠打开 **共享设置 → 管理远程快捷动作**，为已配对的控制端绑定单键、组合键、鼠标中键或侧键。远程控制时，按下触发键即可在被控电脑上打开指定网址或启动本机程序，前台窗口不会收到该键。
 
 跨屏宏免费开放。两端打开「跨屏宏」，选择已配对的设备，添加方向键或等待，点击「请求执行」。接收端需在 30 秒内点击「仅允许这一次，去选窗口」，再用本机鼠标左键单击目标窗口。按 Esc 可停止。每次请求最多 16 步，间隔至少 0.6 秒。旧版仍可使用常规共享。
 
@@ -24,12 +26,12 @@ Windows、macOS 和 Linux 均支持简体中文与英文。首次启动跟随系
 
 | 电脑 | 下载文件 | 安装方式 |
 | --- | --- | --- |
-| Windows 10/11 x64 | `MouseShare-0.7.13-Windows-x64-Setup.exe` | 运行安装程序，保留专用网络防火墙规则 |
-| Apple Silicon Mac，macOS 13+ | `MouseShare-0.7.13-macOS-arm64.dmg` | 打开 DMG，拖入「应用程序」 |
-| Intel Mac，macOS 13+ | `MouseShare-0.7.13-macOS-x86_64.dmg` | 打开 DMG，拖入「应用程序」 |
-| Linux x64，Ubuntu 22.04+ / Debian 12+ | `MouseShare-0.7.13-Linux-x64.deb` 或 `.tar.gz` | `sudo apt install ./文件名.deb`；便携包解压运行 |
-| Linux ARM64，Ubuntu 24.04+ / Debian 13+ | `MouseShare-0.7.13-Linux-arm64.deb` 或 `.tar.gz` | 同上 |
-| Windows 便携版 | `MouseShare-0.7.13-Windows-x64-portable.zip` | 完整解压后运行 `MouseShare.exe` |
+| Windows 10/11 x64 | `MouseShare-0.7.14-Windows-x64-Setup.exe` | 运行安装程序，保留专用网络防火墙规则 |
+| Apple Silicon Mac，macOS 13+ | `MouseShare-0.7.14-macOS-arm64.dmg` | 打开 DMG，拖入「应用程序」 |
+| Intel Mac，macOS 13+ | `MouseShare-0.7.14-macOS-x86_64.dmg` | 打开 DMG，拖入「应用程序」 |
+| Linux x64，Ubuntu 22.04+ / Debian 12+ | `MouseShare-0.7.14-Linux-x64.deb` 或 `.tar.gz` | `sudo apt install ./文件名.deb`；便携包解压运行 |
+| Linux ARM64，Ubuntu 24.04+ / Debian 13+ | `MouseShare-0.7.14-Linux-arm64.deb` 或 `.tar.gz` | 同上 |
+| Windows 便携版 | `MouseShare-0.7.14-Windows-x64-portable.zip` | 完整解压后运行 `MouseShare.exe` |
 
 所有包都包含运行依赖，使用者无需安装 Python。Windows 安装程序仅在安装及添加防火墙规则时请求管理员权限，应用以普通用户身份运行。
 

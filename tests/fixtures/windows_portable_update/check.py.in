@@ -17,7 +17,7 @@ def check(index):
     user = ("张 三", "JaneDoe", "Jane Doe", "张三", "张  三  甲", "JaneDoe", "张  三  甲", "O'Brien 中文")
     base = PureWindowsPath(cwd).parent
     expected_local = base / "Users" / (user[index] if index < 8 else "张 三") / "AppData" / "Local"
-    receipt = str(expected_local / "MouseShare" / "updates" / "0.7.13" / "handoff")
+    receipt = str(expected_local / "MouseShare" / "updates" / "0.7.14" / "handoff")
     round_id = "0123456789abcdef" * 2
     notice = ("rolled_back", "failed", "hash_mismatch")[index - 8] if 8 <= index < 11 else ""
     target = ["--update-round", round_id, "--update-receipt-dir", receipt] if index < 8 else (
