@@ -9,6 +9,7 @@ from .i18n import tr
 from .displays import crossing, native, normalized, project
 from .input.keymap import classify_text_unit
 from .protocol import OPPOSITE
+from .remote_actions import RemoteActions
 from .topology import layout_key, neighbor, validate_layout
 
 _OS_LABEL = {'Darwin': 'macOS', 'Windows': 'Windows', 'Linux': 'Linux'}
@@ -75,6 +76,8 @@ class Engine:
         self.flow = None
         self.controller = False
         self.state = 'local'
+        self.remote_actions = RemoteActions(clock)
+        self.settings.actions_editable = lambda: self.state == 'local'
         self.peer_available = self.paused = self.system_blocked = False
         self.manual_game = settings.get('game_mode')
         self.auto_reason = self.error = ''
@@ -493,6 +496,7 @@ class Engine:
 
     def release(self, tell_peer=True, *, return_edge=None, return_ratio=None, return_point=None, text_cancel=None):
         prior, flow = self.state, self.flow
+        self.remote_actions.reset()
         armed = 'skip'
         if text_cancel and prior in {'sending', 'pending'}:
             armed = self.arm_text_cancel_guard(text_cancel)
@@ -881,6 +885,20 @@ class Engine:
     def flow_matches(self, message, session):
         return not supports(session, 'multi-v1') or bool(self.flow and message.get('flow') == self.flow)
 
+    def _intercept_action(self, session, kind, code, down):
+        key, epoch, flow = peer_id(session), self.input_epoch, self.flow
+        rules = self.remote_actions.rules
+
+        def current():
+            return (not self.stopped and self.state == 'receiving' and self.available
+                    and session is self.session and self.sessions.get(key) is session
+                    and getattr(session, 'connected', False) and getattr(session, 'accepted', False)
+                    and getattr(session, 'lane', None) == 'input' and not session.stopped.is_set()
+                    and key in self.settings.get('peers') and not self.backend.is_elevated()
+                    and self.input_epoch == epoch and self.flow == flow and self.remote_actions.rules is rules)
+
+        return self.remote_actions.intercept(kind, code, down, key, current)
+
     def receive(self, message, session=None):
         session = session or self.session
         kind, key = message['type'], peer_id(session)
@@ -928,6 +946,12 @@ class Engine:
             if supports(session, 'multi-v1') and not message.get('flow'):
                 return
             self.session, self.flow = session, message.get('flow') if supports(session, 'multi-v1') else None
+            # Serialize acquisition with the final settings write, before even syncing modifiers.
+            with self.settings.lock:
+                self.input_epoch += 1
+                self.state, self.route_edge = 'receiving', None
+                rules = (self.settings.get('remote_actions')
+                         if self.settings.get('remote_actions_enabled') else ())
             self._clear_incoming_text()
             self.peer_available = self.availability.get(key, False)
             self.controller = False
@@ -946,12 +970,11 @@ class Engine:
             modifiers = message.get('modifiers') or []
             if modifiers and self.settings.get('swap_ctrl_meta', False):
                 modifiers = [{224: 227, 227: 224, 228: 231, 231: 228}.get(c, c) for c in modifiers]
+            self.remote_actions.reset(rules, modifiers)
             try:
                 self.backend.sync_modifiers(modifiers)
             except OSError:
                 pass
-            self.input_epoch += 1
-            self.state, self.route_edge = 'receiving', None
             self.send({'type': 'entered'})
             return
         active = session is self.session or self.controller and self.participants.get(key) is session
@@ -973,9 +996,10 @@ class Engine:
                 ratio = mapped[1] if mapped and mapped[0] == self.local_id else self.handoff_ratio
             self.release(self.controller, return_ratio=ratio)
         elif kind == 'standby' and self.state == 'receiving':
+            self.remote_actions.reset()
+            self.state = 'standby'
             self._clear_incoming_text()
             self.backend.release_all()
-            self.state = 'standby'
             self.backend.cursor_hidden(True)
         elif kind == 'route':
             self.route(message, session)
@@ -999,11 +1023,14 @@ class Engine:
                 code = message['key']
                 if self.settings.get('swap_ctrl_meta', False):
                     code = {224: 227, 227: 224, 228: 231, 231: 228}.get(code, code)
-                self.backend.key(code, message['down'])
+                if not self._intercept_action(session, kind, code, message['down']):
+                    self.backend.key(code, message['down'])
             elif kind == 'text':
                 for unit in self._incoming_text_units(message.get('unit'), session):
                     self.backend.text_unit(unit)
             elif kind == 'button':
+                if self._intercept_action(session, kind, message['button'], message['down']):
+                    return
                 if self.remote_position != self.posted_position:
                     self.post_remote_position()
                 self.backend.button_at(message['button'], message['down'], self.remote_position)

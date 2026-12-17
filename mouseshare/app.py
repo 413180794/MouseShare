@@ -33,6 +33,7 @@ from .drop_overlay import EdgePortal
 from .elevation import is_elevated, relaunch_as_admin, wait_for_pid_exit
 from .macro_engine import MacroEngine
 from .macro_panel import MacroPanel
+from .remote_actions_ui import RemoteActionsPanel
 from .file_clipboard import FileClipboard
 from .games import GAMES, add_defaults
 from .i18n import exception_text, language, set_language, tr
@@ -547,6 +548,8 @@ class MainWindow(QMainWindow):
         self.device_info = text_label(tr('设备指纹  {p0}', p0=self.identity.id[:16]), "hint")
         body.addWidget(self.device_info)
         layout.addWidget(box)
+        self.remote_actions_panel = RemoteActionsPanel(self)
+        layout.addWidget(self.remote_actions_panel.box)
         box, body = card(tr('软件更新'), tr('检查 GitHub 正式版 Release，下载后自动校验 SHA-256 并替换重启。'))
         update_row = QHBoxLayout()
         update_row.setSpacing(12)
@@ -948,6 +951,7 @@ class MainWindow(QMainWindow):
             self.network.select(state['active_peer'])
         previous_state = getattr(self, 'ui_state', {})
         self.ui_state = state
+        self.remote_actions_panel.update(state["state"])
         need_permission = (not state["ready"] and sys.platform == "darwin" and
                            (self.demo or not all(self.backend.permission_status().values())))
         self.game_button.setChecked(state["manual_game"])

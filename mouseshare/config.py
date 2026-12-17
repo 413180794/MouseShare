@@ -2,10 +2,12 @@
 import json
 import os
 import platform
+import tempfile
 import threading
 from pathlib import Path
 
 from .games import CATALOG_VERSION, DEFAULT_PROCESSES, upgrade_defaults
+from .remote_actions import normalize_rules
 
 
 def data_dir() -> Path:
@@ -26,6 +28,8 @@ class Settings:
             self.directory.chmod(0o700)
         self.path = self.directory / "settings.json"
         self.lock = threading.RLock()
+        self._corrupt = False
+        self.actions_editable = lambda: True
         self.values = {
             "name": platform.node() or "My computer",
             "side": "right", "sensitivity": 1.0,
@@ -35,13 +39,21 @@ class Settings:
             "forward_injected": False, "passthrough_triggers": [], "macro_diagnostics": False,
             "run_as_admin": False, "auto_check_updates": True,
             "language": "system",
+            "remote_actions_enabled": False, "remote_actions": [],
         }
         if self.path.exists():
-            loaded = json.loads(self.path.read_text(encoding="utf-8"))
-            if not isinstance(loaded, dict):
-                raise ValueError("Invalid settings file")
+            try:
+                loaded = json.loads(self.path.read_text(encoding="utf-8"))
+                if not isinstance(loaded, dict):
+                    raise ValueError("Invalid settings file")
+            except (ValueError, RecursionError):
+                # Start unpaired with actions off. Preserve the original on the first save.
+                self._corrupt = True
+                return
             self.values.update(loaded)
             upgrade_defaults(self.values)
+            self.values["remote_actions_enabled"] = loaded.get("remote_actions_enabled") is True
+            self.values["remote_actions"] = normalize_rules(loaded.get("remote_actions"))
         if self.get("side") not in ("left", "right", "top", "bottom"):
             self.values["side"] = "right"
 
@@ -52,14 +64,27 @@ class Settings:
 
     def set(self, **values):
         with self.lock:
-            self.values.update(values)
+            if "remote_actions" in values or "remote_actions_enabled" in values:
+                if not self.actions_editable():
+                    raise PermissionError("Remote actions require local control")
+                if type(values.get("remote_actions_enabled", False)) is not bool:
+                    raise ValueError("Invalid remote actions switch")
+                if "remote_actions" in values:
+                    values["remote_actions"] = normalize_rules(values["remote_actions"], strict=True)
+            updated = {**self.values, **values}
+            if self._corrupt:
+                with tempfile.NamedTemporaryFile(dir=self.directory, prefix="settings.corrupt-",
+                                                 delete=False) as backup:
+                    backup.write(self.path.read_bytes())
+                self._corrupt = False
             tmp = self.path.with_suffix(".tmp")
             fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
             with os.fdopen(fd, "w", encoding="utf-8") as stream:
-                json.dump(self.values, stream, ensure_ascii=False, indent=2)
+                json.dump(updated, stream, ensure_ascii=False, indent=2)
                 stream.flush()
                 os.fsync(stream.fileno())
             os.replace(tmp, self.path)
+            self.values = updated
 
     def trust(self, peer_id, name, host):
         with self.lock:

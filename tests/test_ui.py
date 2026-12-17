@@ -5,10 +5,12 @@ import time
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 import pytest
+from PySide6.QtCore import QTimer
 from PySide6.QtWidgets import QApplication
 
 from mouseshare.app import MainWindow
 from mouseshare.config import Settings
+from mouseshare.remote_actions_ui import ActionsDialog, RuleEditor
 from mouseshare.security import Identity
 from mouseshare.ui import apply_theme
 
@@ -28,6 +30,100 @@ def window(app, tmp_path):
     yield window
     window.shutdown()
     window.close()
+
+
+@pytest.mark.parametrize("language", ["zh_CN", "en"])
+def test_remote_actions_preferences_and_editor(window, app, language):
+    window.language_choice.setCurrentIndex(window.language_choice.findData(language))
+    panel = window.remote_actions_panel
+    assert panel.manage.text() == ("管理远程快捷动作" if language == "zh_CN" else "Manage Remote Actions")
+    dialog = ActionsDialog(window, window.engine)
+    assert not dialog.enabled.isChecked() and not dialog.remove.isEnabled()
+    peer = "a" * 64
+    editor = RuleEditor(dialog)
+    assert editor.peer.currentData() is None
+    assert editor.peer.findData("*") > 0 and editor.peer.findData(peer) > 0
+    assert editor.key.findData(-1) == editor.key.findData(-2) == -1
+    for button in (3, 4, 5):
+        editor.key.setCurrentIndex(editor.key.findData(-button))
+        assert editor.key.currentData() == -button
+        assert not any(check.isEnabled() for check in editor.modifiers.values())
+    editor.action.setCurrentIndex(1)
+    assert not editor.browse.isHidden()
+    editor.action.setCurrentIndex(0)
+    editor.target.setText("https://example.org")
+    editor.accept()
+    assert editor.error.text() and not editor.result()
+    editor.peer.setCurrentIndex(editor.peer.findData("*"))
+    editor.target.setText("javascript:alert(1)")
+    editor.accept()
+    assert "https://" in editor.error.text() and not editor.result()
+    editor.reject()
+
+    def add():
+        draft = dialog.editor
+        draft.peer.setCurrentIndex(draft.peer.findData(peer))
+        draft.key.setCurrentIndex(draft.key.findData(66))
+        draft.modifiers["ctrl"].setChecked(True)
+        draft.target.setText("https://example.org/path")
+        draft.accept()
+
+    QTimer.singleShot(0, add)
+    dialog.edit(new=True)
+    assert dialog.change.isEnabled()
+    item = dialog.table.topLevelItem(0)
+    assert item.text(1) == "example.org" and item.text(2) == "Ctrl + F9"
+    assert "Paired PC" in item.text(4) and item.text(5) == "https://example.org/path"
+    assert item.text(3) == ("打开网址" if language == "zh_CN" else "Open URL")
+    rid = dialog.rules[0]["id"]
+
+    def edit():
+        draft = dialog.editor
+        draft.name.setText("Docs")
+        draft.enabled.setChecked(False)
+        draft.key.setCurrentIndex(draft.key.findData(-4))
+        draft.accept()
+
+    QTimer.singleShot(0, edit)
+    dialog.change.click()
+    dialog.enabled.setChecked(True)
+    dialog.accept()
+    window.save_settings()
+    saved = Settings(window.settings.directory)
+    assert saved.get("remote_actions_enabled")
+    assert saved.get("remote_actions") == [dict(
+        name="Docs", enabled=False, id=rid, trigger=dict(kind="button", button=4),
+        peer_id=peer, action_type="open_url", target="https://example.org/path")]
+    dialog = ActionsDialog(window, window.engine)
+    dialog.table.setCurrentItem(dialog.table.topLevelItem(0))
+    dialog.remove.click()
+    dialog.accept()
+    assert Settings(window.settings.directory).get("remote_actions") == []
+
+
+def test_remote_actions_lock_and_discard_stale_drafts(window, app):
+    panel = window.remote_actions_panel
+    engine = window.engine
+    panel.dialog = ActionsDialog(window, engine)
+    panel.dialog.enabled.setChecked(True)
+    draft = panel.dialog.editor = RuleEditor(panel.dialog)
+    panel.dialog.show()
+    draft.show()
+    engine.state = "receiving"
+    engine.input_epoch += 1
+    engine.status()
+    app.processEvents()
+    assert not panel.manage.isEnabled() and not panel.notice.isHidden()
+    assert not panel.dialog.isVisible() and not draft.isVisible()
+    assert not panel.dialog.enabled.isEnabled()
+    panel.open()
+    engine.state = "local"
+    engine.status()
+    app.processEvents()
+    assert panel.manage.isEnabled() and panel.notice.isHidden()
+    panel.dialog.accept()
+    assert not window.settings.get("remote_actions_enabled")
+    panel.dialog = None
 
 
 def test_settings_save_keeps_pairing_and_all_options(window, app):

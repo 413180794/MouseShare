@@ -1,5 +1,6 @@
 """Exercise two real TLS engines with simulated native devices, including a mid-session game lock."""
 import time
+from unittest.mock import Mock
 
 from mouseshare.config import Settings
 from mouseshare.engine import Engine
@@ -32,6 +33,35 @@ def make_node(path, name, side):
     engine.start()
     network.start()
     return engine, network
+
+
+def test_tls_remote_actions_only_use_receiver_bindings(tmp_path, monkeypatch):
+    source, a = make_node(tmp_path / "a", "Source", "right")
+    target, b = make_node(tmp_path / "b", "Receiver", "left")
+    launch = Mock()
+    monkeypatch.setattr("mouseshare.remote_actions._launch", launch)
+    try:
+        a.connect("127.0.0.1", b.port, b.identity.id)
+        wait_for(lambda: source.peer_available and target.peer_available)
+        target.settings.set(remote_actions_enabled=True, remote_actions=[
+            dict(id="receiver", enabled=True, peer_id=a.identity.id, trigger=dict(kind="key", hid=66),
+                 action_type="open_url", target="https://example.org")])
+        source.enqueue(dict(type="move", x=1919, y=500, dx=5, dy=0))
+        wait_for(lambda: source.state == "sending" and target.state == "receiving")
+        target.backend.key = Mock(wraps=target.backend.key)
+        for down in (True, True, False):
+            source.enqueue(dict(type="key", key=66, down=down))
+        source.enqueue(dict(type="key", key=4, down=True))
+        wait_for(lambda: launch.called and target.backend.injected_keys == {4})
+        launch.assert_called_once_with("open_url", "https://example.org")
+        target.backend.key.assert_called_once_with(4, True)
+        source.command("panic")
+        wait_for(lambda: target.state == "local" and not target.backend.injected_keys)
+    finally:
+        source.stop()
+        target.stop()
+        a.stop()
+        b.stop()
 
 
 def test_two_engines_route_input_and_revoke_on_game_mode(tmp_path):
