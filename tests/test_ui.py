@@ -1,13 +1,18 @@
 """UI reorganizations must preserve saved pairing and all sharing controls."""
+import ntpath
 import os
 import time
+from types import SimpleNamespace
+from unittest.mock import Mock
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 import pytest
-from PySide6.QtCore import QTimer
-from PySide6.QtWidgets import QApplication
+from PySide6.QtCore import Qt, QTimer
+from PySide6.QtTest import QTest
+from PySide6.QtWidgets import QApplication, QLabel, QPushButton
 
+from mouseshare import remote_actions_ui
 from mouseshare.app import MainWindow
 from mouseshare.config import Settings
 from mouseshare.remote_actions_ui import ActionsDialog, RuleEditor
@@ -124,6 +129,73 @@ def test_remote_actions_lock_and_discard_stale_drafts(window, app):
     panel.dialog.accept()
     assert not window.settings.get("remote_actions_enabled")
     panel.dialog = None
+
+
+def test_remote_actions_enter_saves_padded_url_and_disables_own_modifiers(window, app, monkeypatch):
+    dialog = ActionsDialog(window, window.engine)
+    editor = RuleEditor(dialog)
+    editor.peer.setCurrentIndex(editor.peer.findData("*"))
+    for key, family in ((224, "ctrl"), (229, "shift"), (226, "alt"), (231, "meta")):
+        check = editor.modifiers[family]
+        check.setChecked(True)
+        editor.key.setCurrentIndex(editor.key.findData(key))
+        assert not check.isChecked() and not check.isEnabled()
+        assert sum(box.isEnabled() for box in editor.modifiers.values()) == 3
+    browse = Mock(return_value=("", ""))
+    monkeypatch.setattr(remote_actions_ui.QFileDialog, "getOpenFileName", browse)
+    editor.show()
+    editor.target.setFocus()
+    app.processEvents()
+    assert not editor.browse.autoDefault()
+    buttons = editor.findChildren(QPushButton)
+    assert [b.text() for b in buttons if b.isDefault()] == ["确定"]
+    assert not next(b for b in buttons if b.text() == "取消").autoDefault()
+    editor.action.setCurrentIndex(1)
+    QTest.keyClick(editor.target, Qt.Key.Key_Return)
+    assert not editor.result() and editor.error.text()
+    editor.action.setCurrentIndex(0)
+    editor.target.setText("  https://example.com/#a=1&b=2  ")
+    QTest.keyClick(editor.target, Qt.Key.Key_Return)
+    assert editor.result() and editor.rule["target"] == "https://example.com/#a=1&b=2"
+    browse.assert_not_called()
+
+
+def test_remote_actions_windows_picker_filter_and_normalization(window, monkeypatch):
+    dialog = ActionsDialog(window, window.engine)
+    editor = RuleEditor(dialog)
+    editor.action.setCurrentIndex(1)
+    choose = Mock(return_value=("C:/Apps/Tool.lnk", ""))
+    monkeypatch.setattr(remote_actions_ui, "sys", SimpleNamespace(platform="win32"))
+    monkeypatch.setattr(remote_actions_ui, "os", SimpleNamespace(path=ntpath))
+    monkeypatch.setattr(remote_actions_ui.QFileDialog, "getOpenFileName", choose)
+    editor.browse.click()
+    assert "*.exe *.lnk" in choose.call_args.args[3]
+    assert choose.call_args.kwargs["options"] & remote_actions_ui.QFileDialog.Option.DontResolveSymlinks
+    assert editor.target.text() == r"C:\Apps\Tool.lnk"
+
+
+def test_remote_actions_summary_after_save_and_admin_warning_in_both_languages(window, monkeypatch):
+    panel = window.remote_actions_panel
+    assert panel.summary.text() == "已停用 · 已启用规则数 0"
+    monkeypatch.setattr(window.backend, "is_elevated", lambda: True)
+    notices = []
+
+    def save():
+        dialog = panel.dialog
+        notices.extend(label.text() for label in dialog.findChildren(QLabel) if label.property("tone") == "warning")
+        dialog.enabled.setChecked(True)
+        dialog.rules = [dict(id=str(i), enabled=bool(i), peer_id="*", trigger=dict(kind="key", hid=4+i),
+                             action_type="open_url", target="https://example.com") for i in range(2)]
+        dialog.accept()
+
+    QTimer.singleShot(0, save)
+    panel.open()
+    assert len(notices) == 1 and "管理员" in notices[0]
+    assert panel.summary.text() == "已启用 · 已启用规则数 1"
+    window.language_choice.setCurrentIndex(window.language_choice.findData("en"))
+    assert panel.summary.text() == "Enabled · Enabled rules 1"
+    dialog = ActionsDialog(window, window.engine)
+    assert any("administrator mode" in label.text() for label in dialog.findChildren(QLabel))
 
 
 def test_settings_save_keeps_pairing_and_all_options(window, app):

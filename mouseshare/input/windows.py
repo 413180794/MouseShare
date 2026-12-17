@@ -761,6 +761,14 @@ class WindowsBackend(BaseBackend):
                 value.ki = KeyInput(vk, scan, flags, 0, MARKER)
                 self.send(value)
 
+    def mask_action_menu(self):
+        # An unassigned virtual key, tagged like all our own SendInput events.
+        vk = min(MENU_MASK_VKS)
+        for flags in (0, 0x0002):
+            value = Input(type=1)
+            value.ki = KeyInput(vk, 0, flags, 0, MARKER)
+            self.send(value)
+
     def key(self, key, down):
         scan = HID_TO_WIN.get(key)
         if scan is None:

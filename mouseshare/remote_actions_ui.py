@@ -1,16 +1,17 @@
 """Local-only editor for receiver bindings. Drafts expire at a change of ownership."""
+import os
+import sys
 from html import escape
 from pathlib import Path
 from urllib.parse import urlparse
 from uuid import uuid4
 
-from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QFileDialog, QHeaderView, QHBoxLayout, QTreeWidget, QTreeWidgetItem, QVBoxLayout
 
 from .i18n import tr
 from .i18n_widgets import QCheckBox, QComboBox, QDialog, QFormLayout, QLineEdit, QPushButton
 from .input.keymap import TRIGGER_KEYS
-from .remote_actions import MODIFIERS, normalize_rule
+from .remote_actions import MODIFIER_HIDS, MODIFIERS, normalize_rule
 from .trigger_picker import format_trigger_label
 from .ui import ACCENT_INK, ACCENT_SOFT, BG, INK_2, LINE, card, text_label
 
@@ -44,9 +45,11 @@ def _footer(dialog, layout, label):
     row = QHBoxLayout()
     row.addStretch()
     cancel = QPushButton(tr("取消"))
+    cancel.setAutoDefault(False)
     cancel.clicked.connect(dialog.reject)
     row.addWidget(cancel)
     save = QPushButton(label)
+    save.setDefault(True)
     save.setObjectName("primary")
     save.clicked.connect(dialog.accept)
     row.addWidget(save)
@@ -105,6 +108,7 @@ class RuleEditor(QDialog):
         self.target = QLineEdit(rule.get("target", ""))
         row.addWidget(self.target, 1)
         self.browse = QPushButton(tr("选择程序"))
+        self.browse.setAutoDefault(False)
         self.browse.clicked.connect(self.choose_file)
         row.addWidget(self.browse)
         form.addRow(tr("目标"), row)
@@ -115,16 +119,22 @@ class RuleEditor(QDialog):
         _footer(self, layout, tr("确定"))
 
     def refresh(self):
-        for check in self.modifiers.values():
-            check.setEnabled(self.key.currentData() > 0)
+        key = self.key.currentData()
+        for mod, check in self.modifiers.items():
+            if MODIFIER_HIDS.get(key) == mod:
+                check.setChecked(False)
+            check.setEnabled(key > 0 and MODIFIER_HIDS.get(key) != mod)
         app = self.action.currentData() == "launch_app"
         self.browse.setVisible(app)
         self.target.setPlaceholderText(tr("本机程序绝对路径，不含参数") if app else "https://example.com")
 
     def choose_file(self):
-        path, _ = QFileDialog.getOpenFileName(self, tr("选择程序"))
+        pattern = tr("程序和快捷方式 (*.exe *.lnk)") if sys.platform == "win32" else ""
+        # Keep the selected shortcut intact for local LinkInfo validation.
+        options = QFileDialog.Option.DontResolveSymlinks if sys.platform == "win32" else QFileDialog.Option(0)
+        path, _ = QFileDialog.getOpenFileName(self, tr("选择程序"), "", pattern, options=options)
         if path:
-            self.target.setText(path)
+            self.target.setText(os.path.normpath(path))
 
     def accept(self):
         peer = self.peer.currentData()
@@ -135,8 +145,11 @@ class RuleEditor(QDialog):
         mods = [m for m, check in self.modifiers.items() if check.isChecked()]
         trigger = dict(kind="button", button=-key) if key < 0 else dict(kind="key", hid=key, modifiers=mods)
         action = self.action.currentData()
+        target = self.target.text()
+        if action == "open_url":
+            target = target.strip()
         self.rule = normalize_rule(dict(id=self.rule_id, enabled=self.enabled.isChecked(), name=self.name.text(),
-                                        peer_id=peer, trigger=trigger, action_type=action, target=self.target.text()))
+                                        peer_id=peer, trigger=trigger, action_type=action, target=target))
         if not self.rule:
             self.error.setText(tr("请输入完整的 http:// 或 https:// 网址。") if action == "open_url"
                                else tr("请选择有效的本机程序，不支持脚本、命令解释器、网络路径或参数。"))
@@ -159,6 +172,10 @@ class ActionsDialog(QDialog):
         self.enabled = QCheckBox(tr("启用本机远程快捷动作（默认关闭）"))
         self.enabled.setChecked(engine.settings.get("remote_actions_enabled"))
         body.addWidget(self.enabled)
+        if engine.backend.is_elevated():
+            warning = text_label(tr("当前以管理员权限运行，请以普通用户身份重启后再使用远程快捷动作。"), "hint", True)
+            warning.setProperty("tone", "warning")
+            body.addWidget(warning)
         body.addWidget(text_label(tr("仅授权可信目标。指定设备的规则优先，同一来源下首条匹配的启用规则生效。"), "hint", True))
         self.table = QTreeWidget()
         self.table.setStyleSheet(f"""
@@ -256,12 +273,23 @@ class RemoteActionsPanel:
         self.box, body = card(tr("远程快捷动作"), tr("已配对电脑控制本机时，绑定的触发键会在本机执行动作，前台窗口不会收到该键。"))
         self.manage = QPushButton(tr("管理远程快捷动作"))
         self.manage.clicked.connect(self.open)
-        body.addWidget(self.manage, 0, Qt.AlignmentFlag.AlignLeft)
+        row = QHBoxLayout()
+        row.addWidget(self.manage)
+        self.summary = text_label("", "hint", True)
+        row.addWidget(self.summary, 1)
+        body.addLayout(row)
+        self.refresh_summary()
         self.notice = text_label(tr("请在本地操作本电脑时修改远程快捷动作"), "hint", True)
         body.addWidget(self.notice)
         if window.backend.is_elevated():
             body.addWidget(text_label(tr("管理员模式下不执行远程快捷动作。"), "hint", True))
         self.update(window.engine.state)
+
+    def refresh_summary(self):
+        settings = self.window.settings
+        state = tr("已启用") if settings.get("remote_actions_enabled") else tr("已停用")
+        count = sum(rule["enabled"] for rule in settings.get("remote_actions"))
+        self.summary.setText(tr("{state} · 已启用规则数 {count}", state=state, count=count))
 
     def update(self, state):
         local = state == "local"
@@ -274,6 +302,7 @@ class RemoteActionsPanel:
         if not self.window.settings.actions_editable():
             return
         self.dialog = ActionsDialog(self.window, self.window.engine)
-        self.dialog.exec()
+        if self.dialog.exec():
+            self.refresh_summary()
         self.dialog.deleteLater()
         self.dialog = None

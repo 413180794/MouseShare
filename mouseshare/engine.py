@@ -897,7 +897,18 @@ class Engine:
                     and key in self.settings.get('peers') and not self.backend.is_elevated()
                     and self.input_epoch == epoch and self.flow == flow and self.remote_actions.rules is rules)
 
-        return self.remote_actions.intercept(kind, code, down, key, current)
+        consumed = self.remote_actions.intercept(kind, code, down, key, current,
+                                                 self.backend.release_action_modifiers)
+        if not consumed and down:
+            self._restore_action_modifiers()
+        return consumed
+
+    def _restore_action_modifiers(self):
+        # Preserve a still-held chord when the next ordinary input arrives.
+        released = self.remote_actions.released_modifiers
+        for mod in sorted(released):
+            self.backend.key(mod, True)
+        released.clear()
 
     def receive(self, message, session=None):
         session = session or self.session
@@ -932,10 +943,13 @@ class Engine:
             self.auxiliary(dict(type='control_message', session=session, message=message))
             return
         if kind == 'enter':
-            if self.state == 'standby' and session is self.session and self.flow_matches(message, session):
+            resuming = self.state == 'standby' and session is self.session and self.flow_matches(message, session)
+            if resuming:
                 self.backend.cursor_hidden(False)
-                self.state = 'local'
-            if not self.available or self.backend.keys or self.backend.buttons or self.state != 'local':
+            if (not self.available or self.backend.keys or self.backend.buttons
+                    or (self.state != 'local' and not resuming)):
+                if resuming:
+                    self.release(False)
                 reply = {'type': 'release'}
                 if message.get('flow'):
                     reply['flow'] = message['flow']
@@ -1035,6 +1049,7 @@ class Engine:
                     self.post_remote_position()
                 self.backend.button_at(message['button'], message['down'], self.remote_position)
             elif kind == 'scroll':
+                self._restore_action_modifiers()
                 if self.remote_position != self.posted_position:
                     self.post_remote_position()
                 self.backend.scroll(message['dx'], message['dy'])

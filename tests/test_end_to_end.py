@@ -38,6 +38,7 @@ def make_node(path, name, side):
 def test_tls_remote_actions_only_use_receiver_bindings(tmp_path, monkeypatch):
     source, a = make_node(tmp_path / "a", "Source", "right")
     target, b = make_node(tmp_path / "b", "Receiver", "left")
+    monkeypatch.setattr(target.backend, "is_elevated", lambda: False)
     launch = Mock()
     monkeypatch.setattr("mouseshare.remote_actions._launch", launch)
     try:

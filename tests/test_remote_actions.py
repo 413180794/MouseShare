@@ -1,9 +1,13 @@
 """Receiver authorization, native launch contracts and ownership transitions."""
+import ctypes
+import importlib.util
 import json
 import logging
 import os
+import struct
+import subprocess
 import threading
-from pathlib import PureWindowsPath
+from pathlib import Path, PureWindowsPath
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -11,7 +15,8 @@ import pytest
 
 from mouseshare import remote_actions as actions
 from mouseshare.config import Settings
-from mouseshare.input.base import NullBackend
+from mouseshare.input.base import MARKER, NullBackend
+from mouseshare.input.keymap import MENU_MASK_VKS
 from mouseshare.macro_engine import MacroEngine
 from mouseshare.protocol import valid_input
 
@@ -28,6 +33,7 @@ def rule(**overrides):
 @pytest.mark.parametrize("target", [
     "https://example.org/", "http://localhost:80", "https://[::1]:8443/path",
     "https://例子.测试/链接?q=one%20two&lang=en",
+    "https://example.com/#tab=1&id=2",
 ])
 def test_bookmark(target):
     assert actions.valid_target("open_url", target)
@@ -65,7 +71,8 @@ def test_program_validation(tmp_path):
     assert actions.valid_target("launch_app", str(path))
     for suffix in (" -c run", " && run", " | run", "\0", '"'):
         assert not actions.valid_target("launch_app", str(path) + suffix)
-    for filename in ("bad.cmd", "bad.bat", "bad.ps1", "bad.py", "powershell.exe", "cmd.exe"):
+    for filename in ("bad.cmd", "bad.bat", "bad.ps1", "bad.py", "powershell.exe", "cmd.exe",
+                     "py.exe", "pyw.exe", "py", "pyw", "perl5.36", "perl5.40.exe"):
         other = tmp_path / filename
         other.write_bytes(b"binary")
         other.chmod(0o700)
@@ -86,16 +93,60 @@ def test_mac_bundle(tmp_path, monkeypatch):
     assert not actions.valid_target("launch_app", str(app))
     (app / "Contents/Info.plist").touch()
     assert actions.valid_target("launch_app", str(app))
+    normalized = actions.normalize_rule(rule(action_type="launch_app", target=f"{app}/"))
+    assert normalized["target"] == str(app.resolve())
 
 
-@pytest.mark.parametrize("flags", [0x20, 0x200, 0x2000])
-def test_shortcut_rejects_arguments_expansion_and_run_as(tmp_path, flags):
+def shortcut_bytes(target=r"C:\Program Files\App.exe", flags=0, *, wide=False):
+    clsid = bytes.fromhex("0114020000000000c000000000000046")
+    header = struct.pack("<I16sI", 76, clsid, flags | 0x83) + bytes(52)
+    id_list = struct.pack("<HH", 2, 0)
+    volume = struct.pack("<IIII", 17, 3, 42, 16) + b"\0"
+    base = target.encode("ascii", "replace") + b"\0"
+    paths = base + b"\0"
+    header_size = 36 if wide else 28
+    offset = header_size + len(volume)
+    extra = b""
+    if wide:
+        unicode = (target + "\0").encode("utf-16-le")
+        extra = struct.pack("<II", offset + len(paths), offset + len(paths) + len(unicode))
+        paths += unicode + b"\0\0"
+    info = struct.pack("<7I", offset + len(paths), header_size, 1, header_size, offset, 0, offset + len(base))
+    return header + id_list + info + extra + volume + paths + bytes(4)
+
+
+@pytest.mark.parametrize("flags", [8, 0x10, 0x20, 0x40, 0x200, 0x1000, 0x2000, 0x4000,
+                                   0x20000, 0x800000, 0x02000000, 0x80000000])
+def test_shortcut_rejects_unsafe_flags(tmp_path, flags):
     path = tmp_path / "Test.lnk"
-    path.write_bytes(b"L" + bytes(19) + flags.to_bytes(4, "little") + bytes(52))
+    path.write_bytes(shortcut_bytes(flags=flags))
     assert actions._shortcut_target(path) == ""
 
 
-def test_windows_local_drive_and_shortcut_destinations(monkeypatch):
+@pytest.mark.parametrize("offset", [0, 4, 19, 76, 80, 84, 88, 92, 96, 100, 104, 108, 112])
+def test_shortcut_rejects_bad_header_clsid_and_offsets(tmp_path, offset):
+    path = tmp_path / "Test.lnk"
+    data = bytearray(shortcut_bytes())
+    data[offset] = 0xff
+    path.write_bytes(data)
+    assert actions._shortcut_target(path) == ""
+
+
+def test_shortcut_unicode_and_truncation(tmp_path):
+    path = tmp_path / "Test.lnk"
+    target = r"C:\测试\App.exe"
+    data = shortcut_bytes(target, wide=True)
+    path.write_bytes(data)
+    assert actions._shortcut_target(path) == target
+    for size in (0, 75, 76, 80, 108, len(data) - 5):
+        path.write_bytes(data[:size])
+        assert actions._shortcut_target(path) == ""
+
+
+@pytest.fixture
+def windows_files(monkeypatch, tmp_path):
+    shortcut = tmp_path / "Demo.lnk"
+
     class WindowsFile(PureWindowsPath):
         def resolve(self, strict):
             return self
@@ -103,19 +154,46 @@ def test_windows_local_drive_and_shortcut_destinations(monkeypatch):
         def is_file(self):
             return self.name != "missing.exe"
 
+        def open(self, mode):
+            assert self.name == "Demo.lnk"
+            return shortcut.open(mode)
+
     kernel = SimpleNamespace(GetDriveTypeW=lambda root: 3 if root == "C:\\" else 4)
     monkeypatch.setattr(actions.ctypes, "windll", SimpleNamespace(kernel32=kernel), raising=False)
     monkeypatch.setattr(actions, "sys", SimpleNamespace(platform="win32"))
     monkeypatch.setattr(actions, "Path", WindowsFile)
+    return shortcut
+
+
+def test_windows_local_drive_and_shortcut_destinations(windows_files):
     safe = r"C:\Program Files\App.exe"
     assert actions.valid_target("launch_app", safe)
     for target in [safe, r"C:\missing.exe", r"C:\cmd.exe", r"C:\App.exe:stream.exe", r"C:\bad.cmd",
                    r"C:\another.lnk", r"Z:\remote.exe", r"\\host\share\app.exe", "https://x.test"]:
-        monkeypatch.setattr(actions, "_shortcut_target", lambda _: target)
+        windows_files.write_bytes(shortcut_bytes(target))
         assert actions.valid_target("launch_app", r"C:\Demo.lnk") == (target == safe)
     assert not actions.valid_target("launch_app", r"C:\App.exe -arg")
     assert not actions.valid_target("launch_app", r"\\?\C:\App.exe")
     assert not actions.valid_target("launch_app", "C:relative.exe")
+
+
+def test_shortcut_launch_uses_only_authorized_exe(monkeypatch, windows_files):
+    popen = Mock()
+    monkeypatch.setattr(actions.subprocess, "Popen", popen)
+    windows_files.write_bytes(shortcut_bytes())
+    raw = rule(action_type="launch_app", target=r"C:\Demo.lnk")
+    saved = actions.normalize_rule(raw)
+    assert saved["target"] == r"C:\Program Files\App.exe"
+    actions.execute(raw, lambda: True)
+    windows_files.write_bytes(shortcut_bytes(r"C:\Other.exe"))
+    actions.execute(saved, lambda: True)
+    assert popen.call_count == 2
+    for call in popen.call_args_list:
+        assert call.args == ([saved["target"]],)
+        assert call.kwargs == dict(cwd=r"C:\Program Files", shell=False, close_fds=True,
+                                   stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    with pytest.raises(ValueError):
+        actions._launch("launch_app", raw["target"])
 
 
 @pytest.mark.parametrize("trigger", [
@@ -123,15 +201,21 @@ def test_windows_local_drive_and_shortcut_destinations(monkeypatch):
 ] + [dict(kind="key", hid=code) for code in (0, 3, 232, True, 66.0, "66")] + [
     dict(kind="key", hid=4, modifiers="alt"), dict(kind="key", hid=4, modifiers=[{}, "shift"]),
     dict(kind="key", hid=4, modifiers=["control"]), dict(kind="button", button=4, modifiers=["alt"]),
+    dict(kind="key", hid=228, modifiers=["ctrl"]),
 ])
 def test_unsafe_trigger(trigger):
     assert actions.normalize_rule(rule(trigger=trigger)) is None
 
 
+@pytest.mark.parametrize("peer", ["", " ", "other", "a" * 63, "g" * 64, "a" * 65])
+def test_invalid_source_never_becomes_wildcard(peer):
+    assert actions.normalize_rule(rule(peer_id=peer)) is None
+
+
 def test_safe_defaults_and_corrupt_rules(tmp_path):
     settings = Settings(tmp_path)
     assert settings.get("remote_actions_enabled") is False and settings.get("remote_actions") == []
-    data = rule(peer_id="", trigger=dict(kind="key", hid=4, modifiers=["Alt", "CTRL", "alt"]))
+    data = rule(peer_id="*", trigger=dict(kind="key", hid=4, modifiers=["Alt", "CTRL", "alt"]))
     bad = [None, {}, [], rule(enabled=1), rule(action_type=[]), rule(target="\ud800"),
            rule(target="file://a"), rule(id="a\n"), rule(peer_id=[]), rule(name=1), rule(trigger=[]),
            {k: v for k, v in rule().items() if k != "peer_id"}]
@@ -165,7 +249,8 @@ def test_corrupt_config_starts_safe_and_preserves_original(tmp_path, raw):
 
 @pytest.mark.parametrize(("platform", "kind", "target", "argv"), [
     ("win32", "launch_app", r"C:\My App.exe", [r"C:\My App.exe"]),
-    ("darwin", "launch_app", "/Applications/My App.app", ["open", "-a", "/Applications/My App.app"]),
+    ("darwin", "launch_app", "/Applications/My App.app", ["open", "-a", str(Path("/Applications/My App.app"))]),
+    ("darwin", "launch_app", "/Applications/My App.app/", ["open", "-a", str(Path("/Applications/My App.app"))]),
     ("darwin", "launch_app", "/bin/ls", ["/bin/ls"]),
     ("darwin", "open_url", "https://a.test", ["open", "https://a.test"]),
     ("linux", "open_url", "http://a.test", ["xdg-open", "http://a.test"]),
@@ -175,23 +260,62 @@ def test_launch_arguments(monkeypatch, platform, kind, target, argv):
     popen = Mock()
     monkeypatch.setattr(actions, "sys", SimpleNamespace(platform=platform))
     monkeypatch.setattr(actions.subprocess, "Popen", popen)
+    invoked = threading.Event()
+    popen.return_value.wait.side_effect = invoked.set
     actions._launch(kind, target)
-    popen.assert_called_once_with(argv, shell=False, close_fds=True)
+    expected = dict(shell=False, close_fds=True, stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    if platform == "win32":
+        expected["cwd"] = str(PureWindowsPath(target).parent)
+        popen.return_value.wait.assert_not_called()
+    else:
+        expected["cwd"] = str(Path.home() if kind == "open_url" else Path(target).parent)
+        expected["start_new_session"] = True
+        assert invoked.wait(2)
+    popen.assert_called_once_with(argv, **expected)
 
 
-def test_windows_shell_open_without_parameters(monkeypatch):
-    monkeypatch.setattr(actions, "sys", SimpleNamespace(platform="win32"))
-    start, shell = Mock(), Mock(return_value=33)
-    monkeypatch.setattr(actions.os, "startfile", start, raising=False)
-    monkeypatch.setattr(actions.ctypes, "windll", SimpleNamespace(shell32=SimpleNamespace(ShellExecuteW=shell)),
-                        raising=False)
+@pytest.mark.parametrize("original", [None, "/lib/previous"])
+def test_linux_frozen_launcher_restores_library_search(monkeypatch, original):
+    monkeypatch.setattr(actions, "sys", SimpleNamespace(platform="linux", frozen=True))
+    monkeypatch.setenv("LD_LIBRARY_PATH", "/app/_internal")
+    if original:
+        monkeypatch.setenv("LD_LIBRARY_PATH_ORIG", original)
+    else:
+        monkeypatch.delenv("LD_LIBRARY_PATH_ORIG", raising=False)
+    popen = Mock()
+    monkeypatch.setattr(actions.subprocess, "Popen", popen)
     actions._launch("open_url", "https://a.test")
-    start.assert_called_once_with("https://a.test")
-    actions._launch("launch_app", r"C:\App.lnk")
-    shell.assert_called_once_with(None, "open", r"C:\App.lnk", None, None, 1)
-    shell.return_value = 2
-    with pytest.raises(OSError):
-        actions._launch("launch_app", r"C:\App.lnk")
+    child = popen.call_args.kwargs["env"]
+    assert child.get("LD_LIBRARY_PATH") == original
+    assert "LD_LIBRARY_PATH_ORIG" not in child
+    assert os.environ["LD_LIBRARY_PATH"] == "/app/_internal"
+
+
+@pytest.mark.parametrize(("result", "error"), [(0, False), (1, False), (0, True), (-2147417850, False)])
+def test_windows_url_balances_com_without_mutating_shell(monkeypatch, result, error):
+    monkeypatch.setattr(actions, "sys", SimpleNamespace(platform="win32"))
+    ole = Mock()
+    ole.CoInitializeEx.return_value = result
+    library = Mock(return_value=ole)
+    monkeypatch.setattr(actions.ctypes, "WinDLL", library, raising=False)
+    shell = SimpleNamespace(ShellExecuteW=object())
+    monkeypatch.setattr(actions.ctypes, "windll", SimpleNamespace(shell32=shell), raising=False)
+    start = Mock(side_effect=OSError if error else None)
+    monkeypatch.setattr(actions.os, "startfile", start, raising=False)
+    if result < 0 or error:
+        with pytest.raises(OSError):
+            actions._launch("open_url", "https://a.test")
+    else:
+        actions._launch("open_url", "https://a.test")
+    library.assert_called_once_with("ole32", use_last_error=True)
+    ole.CoInitializeEx.assert_called_once_with(None, 6)
+    if result < 0:
+        start.assert_not_called()
+        ole.CoUninitialize.assert_not_called()
+    else:
+        start.assert_called_once_with("https://a.test")
+        ole.CoUninitialize.assert_called_once_with()
 
 
 def test_execution_revalidates_target_and_redacts_errors(monkeypatch, tmp_path, caplog):
@@ -213,6 +337,7 @@ def receiver(tmp_path, *rules, enabled=True, multi=True, modifiers=(), swap=Fals
     now = [100.]
     engine = MacroEngine(cfg, clock=lambda: now[0])
     engine.backend = backend = NullBackend(lambda event: True)
+    backend.is_elevated = lambda: False  # Simulated regular user, even on root CI runners.
     backend.running = True
     backend.key = Mock(wraps=backend.key)
     backend.button_at = Mock(wraps=backend.button_at)
@@ -260,7 +385,7 @@ def test_write_gate_including_direct_settings(tmp_path, update):
 @pytest.mark.parametrize("reason", ["disabled", "rule_off", "other", "forgotten", "closed", "not_connected",
                                     "unaccepted", "data", "replaced", "wrong_flow", "elevated"])
 def test_only_current_paired_input_session(tmp_path, submitted, reason):
-    peer = "other" if reason == "other" else "*"
+    peer = "f" * 64 if reason == "other" else "*"
     e, session, _, _ = receiver(tmp_path, rule(peer_id=peer, enabled=reason != "rule_off"),
                                 enabled=reason != "disabled")
     if reason == "forgotten":
@@ -344,6 +469,8 @@ def test_combo_left_right_and_modifier_release(tmp_path, submitted, ctrl, alt):
     send(e, ctrl)
     send(e, alt)
     send(e)
+    assert e.remote_actions.remote_pressed_hids == {ctrl, alt, F9}
+    assert not e.backend.injected_keys
     send(e, ctrl, False)
     send(e)
     send(e, alt, False)
@@ -352,13 +479,114 @@ def test_combo_left_right_and_modifier_release(tmp_path, submitted, ctrl, alt):
     assert not e.backend.injected_keys and e.backend.key.call_count == 4
 
 
+@pytest.mark.parametrize("code", [224, 225, 226, 227, 228, 229, 230, 231])
+def test_windows_combo_masks_before_release_and_submission(tmp_path, monkeypatch, submitted, code):
+    # Load an isolated copy with no native calls, including on non-Windows CI.
+    spec = importlib.util.spec_from_file_location("mouseshare.input._action_test",
+                                                 Path(actions.__file__).parent / "input/windows.py")
+    native = importlib.util.module_from_spec(spec)
+    with monkeypatch.context() as mock:
+        mock.setattr(ctypes, "WinDLL", Mock(), raising=False)
+        mock.setattr(ctypes, "WINFUNCTYPE", ctypes.CFUNCTYPE, raising=False)
+        spec.loader.exec_module(native)
+    mod = actions.MODIFIER_HIDS[code]
+    e, _, _, _ = receiver(tmp_path, rule(trigger=dict(kind="key", hid=F9, modifiers=[mod])))
+    b = e.backend
+    events = []
+    b.key = native.WindowsBackend.key.__get__(b)
+    b.mask_action_menu = native.WindowsBackend.mask_action_menu.__get__(b)
+    b.send = lambda value: events.append((value.ki.wVk, value.ki.dwFlags, value.ki.dwExtraInfo))
+    submitted.side_effect = lambda *_: events.append(("submit", set(b.injected_keys), threading.get_ident()))
+    send(e, code)
+    send(e)
+    send(e, code)  # An auto-repeat must not re-inject the modifier.
+    send(e, F9, False)
+    send(e, code, False)
+    assert events[-1] == ("submit", set(), threading.get_ident())
+    assert events[0][0] == events[-2][0] == 0
+    assert not events[0][1] & 2 and events[-2][1] & 2
+    if mod in {"alt", "meta"}:
+        vk = events[1][0]
+        assert vk in MENU_MASK_VKS
+        assert events[1:-2] == [(vk, 0, MARKER), (vk, 2, MARKER)]
+    else:
+        assert len(events) == 3
+    assert not e.remote_actions.remote_pressed_hids and not e.remote_actions.released_modifiers
+
+
+def test_swallowed_modifier_never_qualifies_a_chord(tmp_path, submitted):
+    e, _, _, _ = receiver(tmp_path, rule(id="ctrl", trigger=dict(kind="key", hid=224)),
+                           rule(id="chord", trigger=dict(kind="key", hid=F9, modifiers=["ctrl"])), rule())
+    send(e, 224)
+    send(e)
+    assert [item.args[0]["id"] for item in submitted.call_args_list] == ["ctrl", "bookmark"]
+    send(e, 224, False)
+    send(e, F9, False)
+    e.backend.key.assert_not_called()
+
+
+def test_held_modifier_restored_only_for_next_unbound_input(tmp_path, submitted):
+    e, _, _, _ = receiver(tmp_path, rule(trigger=dict(kind="key", hid=F9, modifiers=["ctrl"])))
+    send(e, 224)
+    send(e)
+    send(e, F9, False)
+    assert not e.backend.injected_keys
+    send(e, 4)
+    assert e.backend.injected_keys == {224, 4}
+    send(e, 4, False)
+    send(e, 224, False)
+    assert not e.backend.injected_keys
+
+
+def test_modifier_release_failure_cancels_submission(tmp_path, submitted):
+    e, _, _, _ = receiver(tmp_path, rule(trigger=dict(kind="key", hid=F9, modifiers=["alt"])))
+    send(e, 226)
+    e.backend.mask_action_menu = Mock(side_effect=OSError)
+    with pytest.raises(OSError):
+        send(e)
+    submitted.assert_not_called()
+    e.release()
+    assert not e.backend.injected_keys
+
+
+@pytest.mark.parametrize("ready", [True, False])
+def test_standby_resume_never_exposes_editable_transition(tmp_path, ready):
+    e, s, _, enter = receiver(tmp_path, rule())
+    e.receive(dict(type="standby", flow=FLOW), s)
+    observed = []
+
+    def check():
+        observed.append(e.state)
+        with pytest.raises(PermissionError):
+            e.settings.set(remote_actions_enabled=False)
+        return ready
+
+    e.backend.ready = check
+    e.receive(enter, s)
+    assert observed == ["standby"]
+    assert e.state == ("receiving" if ready else "local")
+    assert e.settings.get("remote_actions_enabled")
+
+
+def test_posix_root_does_not_consume_or_launch(tmp_path, monkeypatch, submitted):
+    e, _, _, _ = receiver(tmp_path, rule())
+    del e.backend.is_elevated
+    monkeypatch.setattr(os, "geteuid", lambda: 0, raising=False)
+    assert e.backend.is_elevated()
+    send(e)
+    assert e.backend.injected_keys == {F9}
+    submitted.assert_not_called()
+    monkeypatch.setattr(os, "geteuid", lambda: 1000)
+    assert not e.backend.is_elevated()
+
+
 def test_entry_modifiers_after_swap_and_specific_rule_wins(tmp_path, submitted):
     trigger = dict(kind="key", hid=F9, modifiers=["ctrl"])
     e, _, _, _ = receiver(tmp_path, rule(id="all", peer_id="*", trigger=trigger),
                            rule(id="specific", trigger=trigger), modifiers=[227], swap=True)
     send(e)
     assert submitted.call_args.args[0]["id"] == "specific"
-    assert e.backend.injected_keys == {224}
+    assert not e.backend.injected_keys and e.remote_actions.remote_pressed_hids == {224, F9}
     send(e, 227, False)
     assert not e.backend.injected_keys
 
@@ -372,7 +600,7 @@ def test_reset_cancels_pending_and_releases_injected_modifiers(tmp_path, monkeyp
     send(e)
     state = e.remote_actions
     assert state.swallowed_keys == {F9} and state.swallowed_buttons == {5}
-    assert e.backend.injected_keys == {224}
+    assert not e.backend.injected_keys and state.released_modifiers == {224}
     if end == "disconnect":
         e.handle(dict(type="disconnected", session=s))
     elif end in ("panic", "stop"):
@@ -420,10 +648,10 @@ def test_legacy_peer_async_recheck_after_slow_validation(tmp_path, monkeypatch):
     def validate(*_):
         worker.append(threading.get_ident())
         started.set()
-        return resume.wait(3)
+        return rule()["target"] if resume.wait(3) else None
 
     launch = Mock()
-    monkeypatch.setattr(actions, "valid_target", validate)
+    monkeypatch.setattr(actions, "resolve_target", validate)
     monkeypatch.setattr(actions, "_launch", launch)
     try:
         send(e)

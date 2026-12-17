@@ -1,4 +1,5 @@
 """Common native callback handling. Callbacks never perform network or disk I/O."""
+import os
 import threading
 import time
 
@@ -373,9 +374,21 @@ class BaseBackend:
             for code in desired:
                 self.key(code, True)
 
+    def mask_action_menu(self):
+        """Windows masks standalone Alt/Win releases after a swallowed shortcut."""
+
+    def release_action_modifiers(self):
+        with self.inject_lock:
+            keys = self.injected_keys & MODIFIERS
+            if keys & (ALT | META):
+                self.mask_action_menu()
+            for key in sorted(keys):
+                self.key(key, False)
+            return keys
+
     def is_elevated(self):
         """Return True when this backend runs with elevated OS privileges."""
-        return False
+        return hasattr(os, "geteuid") and os.geteuid() == 0
 
     def foreground_elevated(self):
         """Return (elevated, exe_name) when foreground window outranks this process."""

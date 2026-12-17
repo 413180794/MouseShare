@@ -1,5 +1,8 @@
 {
   "远程快捷动作": "Remote Actions",
+  "程序和快捷方式 (*.exe *.lnk)": "Apps and shortcuts (*.exe *.lnk)",
+  "当前以管理员权限运行，请以普通用户身份重启后再使用远程快捷动作。": "Remote Actions are inactive in administrator mode. Restart as a regular user to use them.",
+  "{state} · 已启用规则数 {count}": "{state} · Enabled rules {count}",
   "管理远程快捷动作": "Manage Remote Actions",
   "已配对电脑控制本机时，绑定的触发键会在本机执行动作，前台窗口不会收到该键。": "When a paired computer controls this one, a bound key runs its action here. The foreground window does not receive that key.",
   "请在本地操作本电脑时修改远程快捷动作": "Take local control of this computer to edit Remote Actions.",
