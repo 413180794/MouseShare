@@ -121,7 +121,7 @@ def unicode_key_inputs(unit: int) -> tuple[tuple[int, int, int], tuple[int, int,
 
 def is_altgr_fake_ctrl(vk: int, scan: int) -> bool:
     """Return True for Windows' synthetic LCtrl prefix (scanCode 0x21D) paired with AltGr."""
-    return vk == 0xA2 and (scan & 0x2FF) == 0x21D
+    return vk in (0x11, 0xA2) and (scan & 0x2FF) == 0x21D
 
 
 def decode_windows_key(vk: int, scan: int, flags: int, map_vk=None) -> int | None:

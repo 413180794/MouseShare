@@ -174,7 +174,7 @@ def test_remote_actions_windows_picker_filter_and_normalization(window, monkeypa
     assert editor.target.text() == r"C:\Apps\Tool.lnk"
 
 
-def test_remote_actions_summary_after_save_and_admin_warning_in_both_languages(window, monkeypatch):
+def test_remote_actions_admin_can_save_without_warnings_in_both_languages(window, monkeypatch):
     panel = window.remote_actions_panel
     assert panel.summary.text() == "已停用 · 已启用规则数 0"
     monkeypatch.setattr(window.backend, "is_elevated", lambda: True)
@@ -190,12 +190,17 @@ def test_remote_actions_summary_after_save_and_admin_warning_in_both_languages(w
 
     QTimer.singleShot(0, save)
     panel.open()
-    assert len(notices) == 1 and "管理员" in notices[0]
+    assert not notices
     assert panel.summary.text() == "已启用 · 已启用规则数 1"
     window.language_choice.setCurrentIndex(window.language_choice.findData("en"))
     assert panel.summary.text() == "Enabled · Enabled rules 1"
     dialog = ActionsDialog(window, window.engine)
-    assert any("administrator mode" in label.text() for label in dialog.findChildren(QLabel))
+    assert not any("administrator mode" in label.text() for label in dialog.findChildren(QLabel))
+    editor = RuleEditor(dialog)
+    editor.key.setCurrentIndex(editor.key.findData(230))
+    assert editor.key.currentText() == "RAlt"
+    assert not editor.modifiers["alt"].isEnabled()
+    assert not any(box.isChecked() for box in editor.modifiers.values())
 
 
 def test_settings_save_keeps_pairing_and_all_options(window, app):

@@ -824,8 +824,7 @@ def test_windows_lwin_ralt_altgr_and_special_modifier_passthrough(tmp_path, monk
     drain()
     assert messages == [dict(type='key', key=8, down=True), dict(type='key', key=8, down=False)]
 
-    # 5. Default-off (forward_injected=False) preserves exact original behavior:
-    #    LWin/RAlt/AltGr fake LCtrl forward normally and injected keys are ignored.
+    # 5. Default-off forwards physical keys, never AltGr's synthetic Ctrl or injected keys.
     messages.clear()
     backend.configure(forward_injected=False, passthrough_triggers=['LWin', 'RAlt'])
     assert backend.active_modifiers() == [227, 230]
@@ -838,8 +837,6 @@ def test_windows_lwin_ralt_altgr_and_special_modifier_passthrough(tmp_path, monk
     assert backend.key_proc(0, 0x0101, ctypes.addressof(lwin_phys_up)) == 1
     drain()
     assert messages == [
-        dict(type='key', key=224, down=True),
-        dict(type='key', key=224, down=False),
         dict(type='key', key=227, down=True),
         dict(type='key', key=227, down=False),
     ]
@@ -973,7 +970,7 @@ def test_windows_ahk_default_ctrl_mask_generic_vk_intentional_combo_altgr_route_
         ]
         assert not backend.keys
 
-        # 6. Feature ON with RAlt NOT a trigger: AltGr behaves identically to main (forwards cleanly).
+        # 6. With RAlt not reserved locally, only its physical transitions reach the peer.
         messages.clear()
         backend.configure(forward_injected=True, passthrough_triggers=['LWin'], macro_diagnostics=True)
         assert backend.key_proc(0, 0x0100, ctypes.addressof(fake_lctrl_down)) == 1
@@ -982,9 +979,7 @@ def test_windows_ahk_default_ctrl_mask_generic_vk_intentional_combo_altgr_route_
         assert backend.key_proc(0, 0x0101, ctypes.addressof(ralt_up)) == 1
         drain()
         assert messages == [
-            dict(type='key', key=224, down=True),
             dict(type='key', key=230, down=True),
-            dict(type='key', key=224, down=False),
             dict(type='key', key=230, down=False),
         ]
         assert not backend.keys

@@ -894,7 +894,7 @@ class Engine:
                     and session is self.session and self.sessions.get(key) is session
                     and getattr(session, 'connected', False) and getattr(session, 'accepted', False)
                     and getattr(session, 'lane', None) == 'input' and not session.stopped.is_set()
-                    and key in self.settings.get('peers') and not self.backend.is_elevated()
+                    and key in self.settings.get('peers')
                     and self.input_epoch == epoch and self.flow == flow and self.remote_actions.rules is rules)
 
         consumed = self.remote_actions.intercept(kind, code, down, key, current,

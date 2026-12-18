@@ -219,6 +219,7 @@ class WindowsBackend(BaseBackend):
         self._cursor_shield = WindowsCursorShield()
         self.captured_moves = self.edge_pressure_moves = self.stationary_hook_moves = 0
         self.focus_switches = self.alt_resyncs = 0
+        self._altgr_ctrl_route = None
         self._altgr_passthrough_ctrl = False
         self._dual_delivered_ctrl = False
         # Open from a Win/Alt trigger release until the next click, wheel or key other than a Ctrl mask.
@@ -664,15 +665,24 @@ class WindowsBackend(BaseBackend):
                 if data.dwExtraInfo != MARKER:
                     injected = bool(data.flags & 0x12)
                     down = msg in (0x0100, 0x0104)
+                    # Windows marks AltGr's synthetic Ctrl with scan bit 0x200. Only
+                    # forward the physical RAlt. A genuine Ctrl has its own HID state.
+                    if is_altgr_fake_ctrl(data.vkCode, data.scanCode):
+                        # If the local desktop saw the prefix before capture, it
+                        # still needs its release after crossing the screen edge.
+                        local = self._altgr_ctrl_route == "local" or not self.captured
+                        if self.captured and self._handle_altgr_fake_ctrl_passthrough(down):
+                            local = True
+                        self._altgr_ctrl_route = ("local" if local else "blocked") if down else None
+                        if not local:
+                            return 1
+                        self._log_key("altgr_fake_ctrl_passthrough", msg, data, injected, down, 224)
+                        return U.CallNextHookEx(None, code, msg, pointer)
                     if self._text_guard(injected, data.vkCode, data.scanCode, down) == "drop":
                         return 1
                     if not injected:
                         self._ctrl_mask_window = False
                     if not injected or (self.captured and self.forward_injected):
-                        if not injected and is_altgr_fake_ctrl(data.vkCode, data.scanCode):
-                            if self._handle_altgr_fake_ctrl_passthrough(down):
-                                self._log_key("altgr_fake_ctrl_passthrough", msg, data, injected, down, 224)
-                                return U.CallNextHookEx(None, code, msg, pointer)
                         key = decode_windows_key(data.vkCode, data.scanCode, data.flags, U.MapVirtualKeyW)
                         event = {"type": "key", "key": key, "down": down} if key else None
                         if injected:
@@ -810,9 +820,9 @@ class WindowsBackend(BaseBackend):
         active = []
         for hid, vk in MODIFIER_VKS:
             if U.GetAsyncKeyState(vk) & 0x8000:
-                if self.forward_injected and hid not in self.keys and (
-                    hid in self.passthrough_keys
-                    or (hid == 224 and self._altgr_passthrough_ctrl)
+                if hid not in self.keys and (
+                    (self.forward_injected and hid in self.passthrough_keys)
+                    or (hid == 224 and self._altgr_ctrl_route)
                 ):
                     continue
                 active.append(hid)

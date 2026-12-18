@@ -1,6 +1,9 @@
 """Exercise two real TLS engines with simulated native devices, including a mid-session game lock."""
+import ctypes
 import time
 from unittest.mock import Mock
+
+import pytest
 
 from mouseshare.config import Settings
 from mouseshare.engine import Engine
@@ -38,7 +41,8 @@ def make_node(path, name, side):
 def test_tls_remote_actions_only_use_receiver_bindings(tmp_path, monkeypatch):
     source, a = make_node(tmp_path / "a", "Source", "right")
     target, b = make_node(tmp_path / "b", "Receiver", "left")
-    monkeypatch.setattr(target.backend, "is_elevated", lambda: False)
+    monkeypatch.setattr(target.backend, "is_elevated", lambda: True)
+    monkeypatch.setattr("mouseshare.remote_actions.is_elevated", lambda: False)
     launch = Mock()
     monkeypatch.setattr("mouseshare.remote_actions._launch", launch)
     try:
@@ -63,6 +67,84 @@ def test_tls_remote_actions_only_use_receiver_bindings(tmp_path, monkeypatch):
         target.stop()
         a.stop()
         b.stop()
+
+
+@pytest.mark.parametrize("vk,scan,flags,prefix", [
+    (0xA5, 0x38, 0x21, None),  # VK_RMENU, LLKHF_EXTENDED
+    (0x12, 0xE038, 0, None),  # VK_MENU with extended scan
+    (0xA5, 0x38, 0, (0xA2, 0x21D, 0)),  # AltGr, missing extended flag
+    (0xA5, 0xE038, 1, (0x11, 0xE21D, 0x10)),
+])
+def test_windows_ralt_hook_to_elevated_receiver_tls(tmp_path, monkeypatch, windows_hooks,
+                                                    vk, scan, flags, prefix):
+    source, a = make_node(tmp_path / "a", "Source", "right")
+    target, b = make_node(tmp_path / "b", "Receiver", "left")
+    target.backend.is_elevated = lambda: True
+    launch = Mock()
+    monkeypatch.setattr("mouseshare.remote_actions.is_elevated", lambda: False)
+    monkeypatch.setattr("mouseshare.remote_actions._launch", launch)
+    # Feed real low-level hook callbacks into the TLS engine, with no OS hooks installed.
+    hooks = windows_hooks.WindowsBackend(source.enqueue)
+    hooks.captured = True
+    hooks.configure(forward_injected=bool(prefix and prefix[2]), passthrough_triggers=["LWin"])
+
+    def key(vk, scan, flags, down):
+        data = windows_hooks.KeyHook(vkCode=vk, scanCode=scan, flags=flags | (0 if down else 0x80))
+        assert hooks.key_proc(0, 0x0104 if down else 0x0105, ctypes.addressof(data)) == 1
+
+    try:
+        a.connect("127.0.0.1", b.port, b.identity.id)
+        wait_for(lambda: source.peer_available and target.peer_available)
+        target.settings.set(remote_actions_enabled=True, remote_actions=[
+            dict(id="ralt", enabled=True, peer_id=a.identity.id,
+                 trigger=dict(kind="key", hid=230, modifiers=[]),
+                 action_type="open_url", target="https://example.org")])
+        source.enqueue(dict(type="move", x=1919, y=500, dx=5, dy=0))
+        wait_for(lambda: source.state == "sending" and target.state == "receiving")
+        target.backend.key = Mock(wraps=target.backend.key)
+        if prefix:
+            key(*prefix, True)
+        key(vk, scan, flags, True)
+        key(vk, scan, flags, True)
+        if prefix:
+            windows_hooks.U.GetAsyncKeyState.side_effect = lambda k: 0x8000 if k in (0xA2, 0xA5) else 0
+            assert hooks.active_modifiers() == [230]
+            key(*prefix, False)
+        key(vk, scan, flags, False)
+        assert not hooks.keys
+        # A real Ctrl must still prevent the single-key match and reach the receiver.
+        key(0xA2, 0x1D, 0, True)
+        key(vk, scan, flags, True)
+        key(vk, scan, flags, False)
+        key(0xA2, 0x1D, 0, False)
+        wait_for(lambda: launch.called and target.backend.key.call_count >= 4)
+        launch.assert_called_once_with("open_url", "https://example.org")
+        assert [c.args for c in target.backend.key.call_args_list] == [
+            (224, True), (230, True), (230, False), (224, False)]
+        assert not target.remote_actions.remote_pressed_hids
+        assert not target.backend.injected_keys
+    finally:
+        source.stop()
+        target.stop()
+        a.stop()
+        b.stop()
+
+
+@pytest.mark.parametrize("local_macro", [False, True])
+def test_altgr_prefix_stays_local_across_capture_or_macro_passthrough(windows_hooks, local_macro):
+    emit = Mock()
+    hooks = windows_hooks.WindowsBackend(emit)
+    hooks.configure(forward_injected=local_macro, passthrough_triggers=["RAlt"])
+    hooks.captured = local_macro
+    data = windows_hooks.KeyHook(vkCode=0xA2, scanCode=0x21D)
+    assert hooks.key_proc(0, 0x0100, ctypes.addressof(data)) == 0
+    hooks.captured = True
+    windows_hooks.U.GetAsyncKeyState.side_effect = lambda k: 0x8000 if k == 0xA2 else 0
+    assert hooks.active_modifiers() == []
+    data.flags = 0x80
+    assert hooks.key_proc(0, 0x0101, ctypes.addressof(data)) == 0
+    assert not hooks._altgr_passthrough_ctrl and not hooks.keys
+    emit.assert_not_called()
 
 
 def test_two_engines_route_input_and_revoke_on_game_mode(tmp_path):

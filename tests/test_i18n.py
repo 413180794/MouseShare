@@ -17,6 +17,7 @@ from PySide6.QtWidgets import QAbstractButton, QApplication, QComboBox, QLabel, 
 import mouseshare.i18n as i18n
 from mouseshare.app import Bridge, MainWindow
 from mouseshare.config import Settings
+from mouseshare.engine import _TEXT_CANCEL_NOTICE
 from mouseshare.i18n import Message, exception_text, language, resolve_language, set_language, tr
 from mouseshare.i18n_widgets import retranslate_widgets
 from mouseshare.permissions import PermissionGuide
@@ -53,14 +54,14 @@ def test_windows_display_language_wins_over_regional_locale(monkeypatch):
 
 def test_catalog_is_complete_and_placeholders_match():
     catalog = json.loads((ROOT/'mouseshare/locales/en.json').read_text(encoding='utf-8'))
-    sources = set()
+    sources = set(_TEXT_CANCEL_NOTICE.values())
     for path in (ROOT/'mouseshare').rglob('*.py'):
         tree = ast.parse(path.read_text(encoding='utf-8'))
         for node in ast.walk(tree):
             if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == 'tr':
-                if node.args and isinstance(node.args[0], ast.Constant) and HAN.search(str(node.args[0].value)):
+                if node.args and isinstance(node.args[0], ast.Constant):
                     sources.add(node.args[0].value)
-    assert sources <= catalog.keys(), sources-catalog.keys()
+    assert sources == catalog.keys()
     def fields(text):
         return {name for _, name, _, _ in Formatter().parse(text) if name is not None}
     for source, english in catalog.items():

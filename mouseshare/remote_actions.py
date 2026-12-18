@@ -10,8 +10,12 @@ import sys
 import threading
 import unicodedata
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 from pathlib import Path, PureWindowsPath
 from urllib.parse import urlparse
+
+from .elevation import is_elevated
+from .windows_shell import initialize_com, open_on_desktop
 
 MODIFIERS = ("ctrl", "alt", "shift", "meta")
 MODIFIER_HIDS = dict(zip(range(224, 232), ("ctrl", "shift", "alt", "meta") * 2))
@@ -203,18 +207,25 @@ def normalize_rules(values, *, strict=False):
 
 
 def _windows_open_url(target):
-    ole = ctypes.WinDLL("ole32", use_last_error=True)
-    ole.CoInitializeEx.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
-    ole.CoInitializeEx.restype = ctypes.c_long
-    ole.CoUninitialize.argtypes = []
-    ole.CoUninitialize.restype = None
-    # COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE. Balance S_FALSE too.
-    if ole.CoInitializeEx(None, 0x2 | 0x4) not in (0, 1):
-        raise OSError("COM initialization failed")
-    try:
+    with ExitStack() as stack:
+        try:
+            initialize_com(stack)
+        except Exception:
+            # Even if COM is unavailable or the worker already uses a different
+            # apartment, still attempt ShellExecuteW through Python's startfile.
+            _LOG.warning("COM unavailable for direct URL launch")
         os.startfile(target)
-    finally:
-        ole.CoUninitialize()
+
+
+def _try_desktop(target, current):
+    try:
+        if not is_elevated():
+            return False
+        if open_on_desktop(target, current):
+            return True
+    except Exception as exc:
+        _LOG.warning("Desktop launch unavailable (%s)", type(exc).__name__)
+    return False
 
 
 def _launch(action, target):
@@ -258,8 +269,11 @@ def execute(rule, current):
             if resolved is None:
                 result = "invalid"
             elif current():  # Filesystem validation can outlive an entire control round.
-                _launch(action, resolved)
-                result = "submitted"
+                if sys.platform == "win32" and _try_desktop(resolved, current):
+                    result = "submitted"
+                elif current():  # Keep the same authorization gate on direct fallback.
+                    _launch(action, resolved)
+                    result = "submitted"
     except Exception as exc:
         result = type(exc).__name__  # Exception messages can contain the complete URL/path.
     level = logging.INFO if result in ("submitted", "cancelled") else logging.WARNING

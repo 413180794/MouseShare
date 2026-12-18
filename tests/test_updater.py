@@ -744,11 +744,11 @@ def test_update_check_one_fallback_stable_channel_and_package_split(tmp_path):
     inst = InstallMode("win32", "x64", "windows_installer", tmp_path, tmp_path / "MouseShare.exe", True)
     digest = "a" * 64
     sums = (
-        f"{digest}  MouseShare-0.7.14-Windows-x64-portable.zip\n"
-        f"{'b' * 64}  MouseShare-0.7.14-Windows-x64-Setup.exe\n"
+        f"{digest}  MouseShare-0.7.15-Windows-x64-portable.zip\n"
+        f"{'b' * 64}  MouseShare-0.7.15-Windows-x64-Setup.exe\n"
     ).encode()
-    sums_url = "https://github.com/413180794/MouseShare/releases/download/v0.7.14/SHA256SUMS.txt"
-    good_final = "https://github.com/413180794/MouseShare/releases/tag/v0.7.14"
+    sums_url = "https://github.com/413180794/MouseShare/releases/download/v0.7.15/SHA256SUMS.txt"
+    good_final = "https://github.com/413180794/MouseShare/releases/tag/v0.7.15"
 
     def web(final):
         return {
@@ -788,7 +788,7 @@ def test_update_check_one_fallback_stable_channel_and_package_split(tmp_path):
     recovered = _FakeOpener({LATEST_RELEASE_API: boom(http.client.IncompleteRead(b"ab")), **web(good_final)})
     recovered_result = check_for_update(current_version="0.7.11", install_mode=port, opener=recovered, timeout=1)
     assert recovered_result.status == "update_available"
-    assert recovered_result.release.version == "0.7.14"
+    assert recovered_result.release.version == "0.7.15"
     assert recovered_result.asset.name.endswith("-portable.zip")
 
     broken = _FakeOpener({
@@ -800,8 +800,8 @@ def test_update_check_one_fallback_stable_channel_and_package_split(tmp_path):
     assert "BadStatusLine" in broken_result.message and "TimeoutError" in broken_result.message
 
     for final in (
-        "https://evil.example/413180794/MouseShare/releases/tag/v0.7.14",
-        "http://github.com/413180794/MouseShare/releases/tag/v0.7.14",
+        "https://evil.example/413180794/MouseShare/releases/tag/v0.7.15",
+        "http://github.com/413180794/MouseShare/releases/tag/v0.7.15",
     ):
         foreign = _FakeOpener({LATEST_RELEASE_API: boom(TimeoutError("t")), **web(final)})
         foreign_result = check_for_update(current_version="0.7.11", install_mode=port, opener=foreign, timeout=1)
@@ -819,7 +819,7 @@ def test_update_check_one_fallback_stable_channel_and_package_split(tmp_path):
     beta_sums = "https://github.com/413180794/MouseShare/releases/download/v0.9.0-beta.1/SHA256SUMS.txt"
     atom = (
         b'<a href="https://github.com/413180794/MouseShare/releases/tag/v0.9.0-beta.1"/>'
-        b'<a href="https://github.com/413180794/MouseShare/releases/tag/v0.7.14"/>'
+        b'<a href="https://github.com/413180794/MouseShare/releases/tag/v0.7.15"/>'
     )
     atom_opener = _FakeOpener({
         LATEST_RELEASE_API: boom(TimeoutError("t")),
@@ -830,7 +830,7 @@ def test_update_check_one_fallback_stable_channel_and_package_split(tmp_path):
     })
     atom_result = check_for_update(current_version="0.7.11", install_mode=port, opener=atom_opener, timeout=1)
     assert atom_result.status == "update_available"
-    assert atom_result.release.version == "0.7.14"
+    assert atom_result.release.version == "0.7.15"
     assert beta_sums not in atom_opener.requested
 
     pre_only = {
@@ -844,24 +844,24 @@ def test_update_check_one_fallback_stable_channel_and_package_split(tmp_path):
     })
     assert check_for_update(current_version="0.7.11", install_mode=port, opener=pre_opener).status == "no_release"
 
-    zip_only = [ReleaseAsset("MouseShare-0.7.14-Windows-x64-portable.zip", "https://github.com/d/p.zip")]
-    setup_only = [ReleaseAsset("MouseShare-0.7.14-Windows-x64-Setup.exe", "https://github.com/d/s.exe")]
-    arm_only = [ReleaseAsset("MouseShare-0.7.14-Windows-arm64-Setup.exe", "https://github.com/d/a.exe")]
-    assert select_asset(zip_only, "0.7.14", inst) is None
-    assert select_asset(setup_only, "0.7.14", port) is None
-    assert select_asset(arm_only, "0.7.14", inst) is None
-    assert select_asset(zip_only + setup_only, "0.7.14", inst).name.endswith("Setup.exe")
-    assert select_asset(zip_only + setup_only, "0.7.14", port).name.endswith("portable.zip")
+    zip_only = [ReleaseAsset("MouseShare-0.7.15-Windows-x64-portable.zip", "https://github.com/d/p.zip")]
+    setup_only = [ReleaseAsset("MouseShare-0.7.15-Windows-x64-Setup.exe", "https://github.com/d/s.exe")]
+    arm_only = [ReleaseAsset("MouseShare-0.7.15-Windows-arm64-Setup.exe", "https://github.com/d/a.exe")]
+    assert select_asset(zip_only, "0.7.15", inst) is None
+    assert select_asset(setup_only, "0.7.15", port) is None
+    assert select_asset(arm_only, "0.7.15", inst) is None
+    assert select_asset(zip_only + setup_only, "0.7.15", inst).name.endswith("Setup.exe")
+    assert select_asset(zip_only + setup_only, "0.7.15", port).name.endswith("portable.zip")
 
     handler = _GitHubRedirectHandler()
-    request = urllib.request.Request("https://github.com/413180794/MouseShare/releases/download/v0.7.14/app.zip")
+    request = urllib.request.Request("https://github.com/413180794/MouseShare/releases/download/v0.7.15/app.zip")
     allowed = handler.redirect_request(
         request, None, 302, "Found", {},
         "https://release-assets.githubusercontent.com/github-production-release-asset/app.zip",
     )
     assert allowed.full_url.startswith("https://release-assets.githubusercontent.com/")
     for target in (
-        "http://github.com/413180794/MouseShare/releases/tag/v0.7.14",
+        "http://github.com/413180794/MouseShare/releases/tag/v0.7.15",
         "https://evil.example/app.zip",
         "https://github.com:444/413180794/MouseShare/a.zip",
     ):
@@ -899,11 +899,11 @@ def test_sidecar_start_restores_dll_directory_and_rejects_cross_package(tmp_path
     app_dir = tmp_path / "app"
     app_dir.mkdir()
     (app_dir / "MouseShare.exe").write_bytes(b"OLD")
-    package = tmp_path / "MouseShare-0.7.14-Windows-x64-portable.zip"
+    package = tmp_path / "MouseShare-0.7.15-Windows-x64-portable.zip"
     with zipfile.ZipFile(package, "w") as archive:
         archive.writestr("MouseShare/MouseShare.exe", b"new")
     digest = file_sha256(package)
-    setup = tmp_path / "MouseShare-0.7.14-Windows-x64-Setup.exe"
+    setup = tmp_path / "MouseShare-0.7.15-Windows-x64-Setup.exe"
     setup.write_bytes(b"MZ-not-run")
     port = InstallMode("win32", "x64", "windows_portable", app_dir, app_dir / "MouseShare.exe", True)
     inst = InstallMode("win32", "x64", "windows_installer", app_dir, app_dir / "MouseShare.exe", True)
@@ -993,7 +993,7 @@ def test_sidecar_start_restores_dll_directory_and_rejects_cross_package(tmp_path
             expected_sha256=file_sha256(setup), parent_pid=9,
             spawn=lambda *args, **kwargs: spawned.append(1),
         )
-    arm_setup = tmp_path / "MouseShare-0.7.14-Windows-arm64-Setup.exe"
+    arm_setup = tmp_path / "MouseShare-0.7.15-Windows-arm64-Setup.exe"
     (app_dir / "unins000.dat").write_bytes(b"INSTALL")
     arm_setup.write_bytes(b"MZ-arm")
     with pytest.raises(UpdateError):
@@ -1739,7 +1739,7 @@ def test_fast_exit_zero_writes_handoff_receipts_without_claiming_takeover(tmp_pa
     states = [item["state"] for item in payload["yielded"]]
     assert states == ["elevated_handoff", "yielded_to_instance"]
     admin = payload["admin"][0]
-    assert admin["version"] == "0.7.14"
+    assert admin["version"] == "0.7.15"
     assert admin["exe"]
     assert _outcome(
         "exited", 0, [], payload["admin"], version=admin["version"], spawn_pid=admin["pid"], exe=admin["exe"],

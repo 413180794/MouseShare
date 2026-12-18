@@ -1,11 +1,10 @@
 """Receiver authorization, native launch contracts and ownership transitions."""
-import ctypes
-import importlib.util
 import json
 import logging
 import os
 import struct
 import subprocess
+import sys
 import threading
 from pathlib import Path, PureWindowsPath
 from types import SimpleNamespace
@@ -13,7 +12,7 @@ from unittest.mock import Mock
 
 import pytest
 
-from mouseshare import remote_actions as actions
+from mouseshare import remote_actions as actions, windows_shell
 from mouseshare.config import Settings
 from mouseshare.input.base import MARKER, NullBackend
 from mouseshare.input.keymap import MENU_MASK_VKS
@@ -177,6 +176,7 @@ def windows_files(monkeypatch, tmp_path):
     monkeypatch.setattr(actions.ctypes, "windll", SimpleNamespace(kernel32=kernel), raising=False)
     monkeypatch.setattr(actions, "sys", SimpleNamespace(platform="win32"))
     monkeypatch.setattr(actions, "Path", WindowsFile)
+    monkeypatch.setattr(actions, "is_elevated", lambda: False)
     return shortcut
 
 
@@ -323,23 +323,107 @@ def test_windows_url_balances_com_without_mutating_shell(monkeypatch, result, er
     monkeypatch.setattr(actions.ctypes, "windll", SimpleNamespace(shell32=shell), raising=False)
     start = Mock(side_effect=OSError if error else None)
     monkeypatch.setattr(actions.os, "startfile", start, raising=False)
-    if result < 0 or error:
+    if error:
         with pytest.raises(OSError):
             actions._launch("open_url", "https://a.test")
     else:
         actions._launch("open_url", "https://a.test")
     library.assert_called_once_with("ole32", use_last_error=True)
     ole.CoInitializeEx.assert_called_once_with(None, 6)
+    start.assert_called_once_with("https://a.test")
     if result < 0:
-        start.assert_not_called()
         ole.CoUninitialize.assert_not_called()
     else:
-        start.assert_called_once_with("https://a.test")
         ole.CoUninitialize.assert_called_once_with()
+
+
+@pytest.mark.parametrize("action,target", [
+    ("open_url", "https://example.org/?a=1&b=2"),
+    ("launch_app", r"C:\Program Files\App.exe"),
+    ("launch_app", r"C:\Demo.lnk"),
+])
+@pytest.mark.parametrize("outcome", ["desktop", "no_shell", "failed", "com_error", "expired"])
+def test_elevated_windows_launch(monkeypatch, windows_files, caplog, action, target, outcome):
+    windows_files.write_bytes(shortcut_bytes())
+    expected = target if action == "open_url" else r"C:\Program Files\App.exe"
+    monkeypatch.setattr(actions, "is_elevated", lambda: True)
+    start, popen = Mock(), Mock()
+    monkeypatch.setattr(actions.os, "startfile", start, raising=False)
+    monkeypatch.setattr(actions.subprocess, "Popen", popen)
+    ole, auto = Mock(), Mock()
+    ole.CoInitializeEx.return_value = -1 if outcome == "com_error" else 1
+    auto.SysAllocString.return_value = 1234
+    libraries = {"ole32": ole, "oleaut32": auto}
+    monkeypatch.setattr(actions.ctypes, "WinDLL", lambda name, **kw: libraries[name], raising=False)
+    live = True
+    acquired, released = [], []
+
+    def acquire(*args):
+        if outcome == "no_shell" and acquired:
+            return 1  # S_FALSE from FindWindowSW.
+        acquired.append(len(acquired) + 1)
+        args[-1]._obj.value = acquired[-1]
+        return 0
+
+    ole.CoCreateInstance.side_effect = acquire
+    execute = Mock(return_value=-1 if outcome == "failed" else 0)
+
+    def method(obj, slot, *types):
+        nonlocal live
+        if slot == 2:
+            return lambda ptr: released.append(ptr.value)
+        if slot == 31:
+            if outcome == "expired":
+                live = False
+            return execute
+        return acquire
+
+    monkeypatch.setattr(windows_shell, "_method", method)
+    actions.execute(rule(action_type=action, target=target), lambda: live)
+    assert released == acquired[::-1]
+    assert target not in caplog.text
+    if outcome == "com_error":
+        ole.CoUninitialize.assert_not_called()
+    else:
+        assert ole.CoUninitialize.call_count == 1 + (action == "open_url" and outcome in {"no_shell", "failed"})
+    if outcome not in {"no_shell", "com_error"}:
+        auto.SysAllocString.assert_called_once_with(expected)
+        auto.SysFreeString.assert_called_once_with(1234)
+    if outcome in {"desktop", "failed"}:
+        execute.assert_called_once()
+        _, filename, args, directory, verb, show = execute.call_args.args
+        assert filename == 1234 and (args.vt, directory.vt, verb.vt, show.value) == (0, 0, 0, 1)
+    else:
+        execute.assert_not_called()
+    if outcome in {"desktop", "expired"}:
+        start.assert_not_called()
+        popen.assert_not_called()
+    elif action == "open_url":
+        start.assert_called_once_with(expected)
+        popen.assert_not_called()
+    else:
+        start.assert_not_called()
+        popen.assert_called_once_with([expected], shell=False, close_fds=True, cwd=r"C:\Program Files",
+                                      stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Requires the Windows desktop shell")
+def test_windows_desktop_dispatch_without_launch():
+    import ctypes
+
+    user = ctypes.WinDLL("user32")
+    user.GetShellWindow.restype = ctypes.c_void_p
+    if not user.GetShellWindow():
+        pytest.skip("No interactive desktop")
+    # Exercise the actual COM identifiers and vtables, cancelling just before ShellExecute.
+    current = Mock(return_value=False)
+    assert not windows_shell.open_on_desktop("https://example.org/", current)
+    current.assert_called_once_with()
 
 
 def test_execution_revalidates_target_and_redacts_errors(monkeypatch, tmp_path, caplog):
     caplog.set_level(logging.INFO, logger=actions.__name__)
+    monkeypatch.setattr(actions, "is_elevated", lambda: False)
     launch = Mock(side_effect=OSError("private.example"))
     monkeypatch.setattr(actions, "_launch", launch)
     actions.execute(rule(action_type="launch_app", target=str(tmp_path / "private.exe")), lambda: True)
@@ -403,7 +487,7 @@ def test_write_gate_including_direct_settings(tmp_path, update):
 
 
 @pytest.mark.parametrize("reason", ["disabled", "rule_off", "other", "forgotten", "closed", "not_connected",
-                                    "unaccepted", "data", "replaced", "wrong_flow", "elevated"])
+                                    "unaccepted", "data", "replaced", "wrong_flow"])
 def test_only_current_paired_input_session(tmp_path, submitted, reason):
     peer = "f" * 64 if reason == "other" else "*"
     e, session, _, _ = receiver(tmp_path, rule(peer_id=peer, enabled=reason != "rule_off"),
@@ -420,8 +504,6 @@ def test_only_current_paired_input_session(tmp_path, submitted, reason):
         session.lane = "data"
     if reason == "replaced":
         e.sessions[PEER] = object()
-    if reason == "elevated":
-        e.backend.is_elevated = lambda: True
     send(e, flow="c" * 32 if reason == "wrong_flow" else FLOW)
     submitted.assert_not_called()
     assert e.backend.injected_keys == (set() if reason == "wrong_flow" else {F9})
@@ -500,15 +582,8 @@ def test_combo_left_right_and_modifier_release(tmp_path, submitted, ctrl, alt):
 
 
 @pytest.mark.parametrize("code", [224, 225, 226, 227, 228, 229, 230, 231])
-def test_windows_combo_masks_before_release_and_submission(tmp_path, monkeypatch, submitted, code):
-    # Load an isolated copy with no native calls, including on non-Windows CI.
-    spec = importlib.util.spec_from_file_location("mouseshare.input._action_test",
-                                                 Path(actions.__file__).parent / "input/windows.py")
-    native = importlib.util.module_from_spec(spec)
-    with monkeypatch.context() as mock:
-        mock.setattr(ctypes, "WinDLL", Mock(), raising=False)
-        mock.setattr(ctypes, "WINFUNCTYPE", ctypes.CFUNCTYPE, raising=False)
-        spec.loader.exec_module(native)
+def test_windows_combo_masks_before_release_and_submission(tmp_path, windows_hooks, submitted, code):
+    native = windows_hooks
     mod = actions.MODIFIER_HIDS[code]
     e, _, _, _ = receiver(tmp_path, rule(trigger=dict(kind="key", hid=F9, modifiers=[mod])))
     b = e.backend
@@ -588,14 +663,16 @@ def test_standby_resume_never_exposes_editable_transition(tmp_path, ready):
     assert e.settings.get("remote_actions_enabled")
 
 
-def test_posix_root_does_not_consume_or_launch(tmp_path, monkeypatch, submitted):
+def test_posix_root_consumes_and_submits(tmp_path, monkeypatch, submitted):
     e, _, _, _ = receiver(tmp_path, rule())
     del e.backend.is_elevated
     monkeypatch.setattr(os, "geteuid", lambda: 0, raising=False)
     assert e.backend.is_elevated()
     send(e)
-    assert e.backend.injected_keys == {F9}
-    submitted.assert_not_called()
+    send(e, down=False)
+    e.backend.key.assert_not_called()
+    submitted.assert_called_once()
+    assert submitted.call_args.args[1]()
     monkeypatch.setattr(os, "geteuid", lambda: 1000)
     assert not e.backend.is_elevated()
 
@@ -660,6 +737,7 @@ def test_pending_work_checks_live_session_again(tmp_path, submitted, cancel):
 
 
 def test_legacy_peer_async_recheck_after_slow_validation(tmp_path, monkeypatch):
+    monkeypatch.setattr(actions, "is_elevated", lambda: False)
     e, session, _, enter = receiver(tmp_path, rule(), multi=False)
     started, resume = threading.Event(), threading.Event()
     owner = threading.get_ident()

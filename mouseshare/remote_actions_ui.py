@@ -172,10 +172,6 @@ class ActionsDialog(QDialog):
         self.enabled = QCheckBox(tr("启用本机远程快捷动作（默认关闭）"))
         self.enabled.setChecked(engine.settings.get("remote_actions_enabled"))
         body.addWidget(self.enabled)
-        if engine.backend.is_elevated():
-            warning = text_label(tr("当前以管理员权限运行，请以普通用户身份重启后再使用远程快捷动作。"), "hint", True)
-            warning.setProperty("tone", "warning")
-            body.addWidget(warning)
         body.addWidget(text_label(tr("仅授权可信目标。指定设备的规则优先，同一来源下首条匹配的启用规则生效。"), "hint", True))
         self.table = QTreeWidget()
         self.table.setStyleSheet(f"""
@@ -281,8 +277,6 @@ class RemoteActionsPanel:
         self.refresh_summary()
         self.notice = text_label(tr("请在本地操作本电脑时修改远程快捷动作"), "hint", True)
         body.addWidget(self.notice)
-        if window.backend.is_elevated():
-            body.addWidget(text_label(tr("管理员模式下不执行远程快捷动作。"), "hint", True))
         self.update(window.engine.state)
 
     def refresh_summary(self):
