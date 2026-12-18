@@ -14,6 +14,7 @@ import pytest
 
 from mouseshare import remote_actions as actions, windows_shell
 from mouseshare.config import Settings
+from mouseshare.diagnostics import diagnostics
 from mouseshare.input.base import MARKER, NullBackend
 from mouseshare.input.keymap import MENU_MASK_VKS
 from mouseshare.macro_engine import MacroEngine
@@ -380,6 +381,15 @@ def test_elevated_windows_launch(monkeypatch, windows_files, caplog, action, tar
 
     monkeypatch.setattr(windows_shell, "_method", method)
     actions.execute(rule(action_type=action, target=target), lambda: live)
+    report = diagnostics.snapshot()[-1]
+    assert report["result"] == ("cancelled" if outcome == "expired" else "submitted")
+    if outcome != "expired":
+        direct = "ShellExecuteW" if action == "open_url" else "Popen"
+        assert report["method"] == ("IShellDispatch2" if outcome == "desktop" else direct)
+    if outcome in {"failed", "com_error", "no_shell"}:
+        previous = diagnostics.snapshot()[-2]
+        assert previous["result"] == "desktop_failed"
+        assert previous["hresult"] == ("0x00000001" if outcome == "no_shell" else "0xFFFFFFFF")
     assert released == acquired[::-1]
     assert target not in caplog.text
     if outcome == "com_error":
@@ -470,6 +480,49 @@ def submitted(monkeypatch):
     submit = Mock()
     monkeypatch.setattr(actions, "submit", submit)
     return submit
+
+
+def test_ralt_diagnostic_decisions_and_master(tmp_path, submitted):
+    trigger = dict(kind="key", hid=230, modifiers=[])
+    e, session, _, enter = receiver(
+        tmp_path, rule(id="off", enabled=False, trigger=trigger),
+        rule(id="other", peer_id="f" * 64, trigger=trigger),
+        rule(id="combo", trigger=dict(trigger, modifiers=["shift"])),
+        rule(trigger=trigger, target="https://example.com/"))
+    for down in (True, False, True, False):
+        send(e, 230, down)
+    submitted.assert_called_once()
+    assert submitted.call_args.args[0]["target"] == "https://example.com/"
+    decisions = [row for row in diagnostics.snapshot() if row["event"] == "decision"][-8:]
+    reasons = ["skipped_rule_disabled", "skipped_peer_mismatch", "skipped_modifier_mismatch"]
+    assert [r["result"] for r in decisions] == [*reasons, "matched", *reasons, "cooldown_suppressed"]
+    assert all(r["active_modifiers"] == [] and r["peer_id"] == PEER and r["hid"] == 230 for r in decisions)
+    e.release()
+    e.settings.set(remote_actions_enabled=False)
+    e.receive(enter, session)
+    send(e, 230)
+    assert diagnostics.snapshot()[-1]["result"] == "master_disabled"
+    submitted.assert_called_once()
+
+
+def test_launch_report_keeps_error_codes_without_exception_text(monkeypatch, windows_files):
+    monkeypatch.setattr(actions, "is_elevated", lambda: True)
+    failure = windows_shell.ShellError("ShellExecute", -2147024891)
+    monkeypatch.setattr(actions, "open_on_desktop", Mock(side_effect=failure))
+    error = OSError(13, "PRIVATE-token", "C:/Users/PRIVATE-user/app.exe")
+    error.winerror = 5
+    monkeypatch.setattr(actions, "_launch", Mock(side_effect=error))
+    config = rule(target="https://example.org/?token=PRIVATE-secret")
+    actions.execute(config, lambda: True)
+    recheck, desktop, fallback = diagnostics.snapshot()[-3:]
+    assert recheck["authorized"] and recheck["result"] == "recheck"
+    assert desktop["method"] == "IShellDispatch2" and desktop["hresult"] == "0x80070005"
+    assert fallback["method"] == "ShellExecuteW" and fallback["winerror"] == 5 and fallback["errno"] == 13
+    assert "PRIVATE" not in json.dumps([recheck, desktop, fallback])
+    actions.execute(config, lambda: False)
+    assert diagnostics.snapshot()[-1]["result"] == "cancelled"
+    actions.execute(dict(config, trigger=dict(kind="key", hid=4)), lambda: True)
+    assert diagnostics.snapshot()[-1]["result"] == "cancelled"
 
 
 @pytest.mark.parametrize("update", [dict(remote_actions_enabled=True), dict(remote_actions_enabled=False),

@@ -14,8 +14,9 @@ from contextlib import ExitStack
 from pathlib import Path, PureWindowsPath
 from urllib.parse import urlparse
 
+from .diagnostics import candidate, diagnostics, error_fields, trigger_fields
 from .elevation import is_elevated
-from .windows_shell import initialize_com, open_on_desktop
+from .windows_shell import ShellError, initialize_com, open_on_desktop
 
 MODIFIERS = ("ctrl", "alt", "shift", "meta")
 MODIFIER_HIDS = dict(zip(range(224, 232), ("ctrl", "shift", "alt", "meta") * 2))
@@ -217,13 +218,24 @@ def _windows_open_url(target):
         os.startfile(target)
 
 
-def _try_desktop(target, current):
+def _record_action(rule, result, **fields):
+    trigger = rule["trigger"]
+    kind = trigger["kind"]
+    code = trigger.get("hid", trigger.get("button"))
+    if candidate(kind, code):
+        diagnostics.record("action", result=result, action_type=rule["action_type"],
+                           source=rule["peer_id"], **trigger_fields(kind, code), **fields)
+
+
+def _try_desktop(rule, target, current):
     try:
         if not is_elevated():
             return False
         if open_on_desktop(target, current):
             return True
     except Exception as exc:
+        _record_action(rule, "desktop_failed", method="IShellDispatch2",
+                       stage=exc.stage if isinstance(exc, ShellError) else "desktop", **error_fields(exc))
         _LOG.warning("Desktop launch unavailable (%s)", type(exc).__name__)
     return False
 
@@ -263,31 +275,44 @@ def _launch(action, target):
 def execute(rule, current):
     action, target = rule["action_type"], rule["target"]
     result = "cancelled"
+    method, failure = None, {}
     try:
-        if current():
+        authorized = current()
+        _record_action(rule, "recheck", authorized=authorized)
+        if authorized:
             resolved = resolve_target(action, target)
             if resolved is None:
                 result = "invalid"
             elif current():  # Filesystem validation can outlive an entire control round.
-                if sys.platform == "win32" and _try_desktop(resolved, current):
+                if sys.platform == "win32" and _try_desktop(rule, resolved, current):
+                    method = "IShellDispatch2"
                     result = "submitted"
                 elif current():  # Keep the same authorization gate on direct fallback.
+                    method = "Popen"
+                    if action == "open_url":
+                        method = {"win32": "ShellExecuteW", "darwin": "open"}.get(sys.platform, "xdg-open")
+                    elif sys.platform == "darwin" and resolved.lower().endswith(".app"):
+                        method = "open"
                     _launch(action, resolved)
                     result = "submitted"
     except Exception as exc:
+        failure = error_fields(exc)
         result = type(exc).__name__  # Exception messages can contain the complete URL/path.
+    _record_action(rule, result, method=method, **failure)
     level = logging.INFO if result in ("submitted", "cancelled") else logging.WARNING
     _LOG.log(level, "remote action id=%s type=%s result=%s", rule["id"], action, result)
 
 
 def submit(rule, current):
     if not _SLOTS.acquire(blocking=False):
+        _record_action(rule, "busy")
         _LOG.warning("remote action id=%s type=%s result=busy", rule["id"], rule["action_type"])
         return
     try:
         future = _POOL.submit(execute, rule, current)
     except RuntimeError:
         _SLOTS.release()
+        _record_action(rule, "unavailable")
         _LOG.warning("remote action id=%s type=%s result=unavailable", rule["id"], rule["action_type"])
         return
     future.add_done_callback(lambda _: _SLOTS.release())
@@ -301,7 +326,8 @@ class RemoteActions:
         self.last_run = {}
         self.reset()
 
-    def reset(self, rules=(), modifiers=()):
+    def reset(self, rules=(), modifiers=(), *, enabled=True):
+        self.enabled = enabled
         self.rules = rules
         self.remote_pressed_hids = set(modifiers)
         self.remote_pressed_buttons = set()
@@ -313,6 +339,14 @@ class RemoteActions:
         keyboard = kind == "key"
         swallowed = self.swallowed_keys if keyboard else self.swallowed_buttons
         held = self.remote_pressed_hids if keyboard else self.remote_pressed_buttons
+        trace = candidate(kind, code)
+        # Evaluate against the other keys before adding the new press. RAlt is itself a trigger.
+        modifiers = {MODIFIER_HIDS[k] for k in self.remote_pressed_hids
+                     if k in MODIFIER_HIDS and k not in self.swallowed_keys and (not keyboard or k != code)}
+        if trace:
+            fields = dict(peer_id=peer, master_enabled=self.enabled, active_modifiers=sorted(modifiers),
+                          **trigger_fields(kind, code))
+            diagnostics.record("receive", down=down, repeat=down and code in held, **fields)
         if not down:
             held.discard(code)
             if keyboard and code in self.released_modifiers:
@@ -327,27 +361,52 @@ class RemoteActions:
         if code in held:
             return False
         held.add(code)
-        if not self.rules:
+        if not self.enabled or not self.rules:
+            if trace:
+                diagnostics.record("decision", result="no_rules" if self.enabled else "master_disabled", **fields)
             return False
-        modifiers = {MODIFIER_HIDS[k] for k in self.remote_pressed_hids
-                     if k in MODIFIER_HIDS and k not in self.swallowed_keys and (not keyboard or k != code)}
         # A device-specific binding takes precedence over a shared default.
         for source in (peer, "*"):
-            for rule in self.rules:
+            for index, rule in enumerate(self.rules, 1):
                 trigger = rule["trigger"]
-                if (not rule["enabled"] or rule["peer_id"] != source or trigger["kind"] != kind
-                        or trigger.get("hid" if keyboard else "button") != code
-                        or modifiers != set(trigger.get("modifiers", []))):
+                if (rule["peer_id"] == "*") != (source == "*"):
+                    continue
+                if not rule["enabled"]:
+                    reason = "skipped_rule_disabled"
+                elif rule["peer_id"] != source:
+                    reason = "skipped_peer_mismatch"
+                elif trigger["kind"] != kind or trigger.get("hid" if keyboard else "button") != code:
+                    reason = "skipped_trigger_mismatch"
+                elif modifiers != set(trigger.get("modifiers", [])):
+                    reason = "skipped_modifier_mismatch"
+                else:
+                    reason = None
+                if reason:
+                    if trace:
+                        diagnostics.record("decision", rule=index, result=reason, **fields)
                     continue
                 if not current():
+                    if trace:
+                        diagnostics.record("decision", rule=index, result="authorization_expired", **fields)
                     return False
                 swallowed.add(code)
                 if modifiers:
                     # Release on the input owner before a new window can take focus.
-                    self.released_modifiers.update(release_modifiers())
+                    try:
+                        self.released_modifiers.update(release_modifiers())
+                    except Exception as exc:
+                        if trace:
+                            diagnostics.record("release_failed", rule=index, **fields, **error_fields(exc))
+                        raise
                 now, rid = self.clock(), rule["id"]
                 if now - self.last_run.get(rid, -1) >= 0.5:
                     self.last_run[rid] = now
+                    if trace:
+                        diagnostics.record("decision", rule=index, result="matched", **fields)
                     submit(rule, current)
+                elif trace:
+                    diagnostics.record("decision", rule=index, result="cooldown_suppressed", **fields)
                 return True
+        if trace:
+            diagnostics.record("decision", result="no_match", **fields)
         return False

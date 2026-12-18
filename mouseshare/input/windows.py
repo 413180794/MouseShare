@@ -3,6 +3,7 @@ import ctypes as C
 import threading
 from ctypes import wintypes as W
 
+from ..diagnostics import KEYS, WINDOWS_KEYS, diagnostics
 from ..elevation import is_elevated as _is_process_elevated, is_pid_elevated
 from ..i18n import tr
 from ..macro_log import macro_log
@@ -220,6 +221,7 @@ class WindowsBackend(BaseBackend):
         self.captured_moves = self.edge_pressure_moves = self.stationary_hook_moves = 0
         self.focus_switches = self.alt_resyncs = 0
         self._altgr_ctrl_route = None
+        self._ignored_macro_alt = set()
         self._altgr_passthrough_ctrl = False
         self._dual_delivered_ctrl = False
         # Open from a Win/Alt trigger release until the next click, wheel or key other than a Ctrl mask.
@@ -336,6 +338,7 @@ class WindowsBackend(BaseBackend):
             self._sync_capture_focus(True)
         super().capture(bool(enabled))
         if not enabled:
+            self._ignored_macro_alt.clear()
             self._altgr_passthrough_ctrl = False
             self._dual_delivered_ctrl = False
             self._ctrl_mask_window = False
@@ -469,6 +472,7 @@ class WindowsBackend(BaseBackend):
         try:
             data = C.cast(pointer, C.POINTER(MouseHook)).contents
             if data.dwExtraInfo == MARKER:
+                self._diagnose_button("self_injected_ignored", msg, data)
                 if msg == 0x0200 and not self.captured:
                     # Our tagged return/injection establishes the coordinate
                     # baseline, while remaining invisible to physical input.
@@ -482,6 +486,7 @@ class WindowsBackend(BaseBackend):
                 if owner is not None:
                     owner.end_local_text_hold()
             if injected and not (self.captured and self.forward_injected):
+                self._diagnose_button("injected_ignored", msg, data)
                 return U.CallNextHookEx(None, code, msg, pointer)
             x, y = data.pt.x, data.pt.y
             if msg == 0x0200:
@@ -513,14 +518,17 @@ class WindowsBackend(BaseBackend):
                 self._ctrl_mask_window = False
             if injected:
                 if self.forwarded_injected(event):
+                    self._diagnose_button("forwarded_injected", msg, data)
                     if self.macro_diagnostics and event["type"] != "move":
                         self._log_mouse("forwarded_injected", msg, data, injected, event)
                     return 1
             elif self.passthrough(event):
+                self._diagnose_button("passthrough", msg, data)
                 if self.macro_diagnostics and event["type"] == "button":
                     self._log_mouse("passthrough", msg, data, injected, event)
                 return U.CallNextHookEx(None, code, msg, pointer)
             elif self.physical(event):
+                self._diagnose_button("physical", msg, data)
                 if self.macro_diagnostics and event["type"] == "button" and event["button"] in self.passthrough_buttons:
                     self._log_mouse("physical_trigger_blocked", msg, data, injected, event)
                 return 1
@@ -528,6 +536,13 @@ class WindowsBackend(BaseBackend):
             self.captured = False
             self.emit({"type": "command", "action": "panic"})
         return U.CallNextHookEx(None, code, msg, pointer)
+
+    def _diagnose_button(self, result, msg, data):
+        if not self.captured or msg not in (0x0207, 0x0208, 0x020B, 0x020C):
+            return
+        button = 3 if msg in (0x0207, 0x0208) else (4 if data.mouseData >> 16 == 1 else 5)
+        diagnostics.record("mouse_hook", result=result, flags=data.flags, injected=bool(data.flags & 3),
+                           button=button, down=msg in (0x0207, 0x020B))
 
     def _log_mouse(self, action, msg, data, injected, event):
         if not (self.captured and self.forward_injected):
@@ -545,6 +560,8 @@ class WindowsBackend(BaseBackend):
 
     def _log_key(self, action, msg, data, injected, down, key):
         """Record macro routing while sharing; never the identity of character keys or text."""
+        if self.captured:
+            diagnostics.hook(action, data.vkCode, data.scanCode, data.flags, down, key)
         if not (self.macro_diagnostics and self.captured and self.forward_injected):
             return
         fake_ctrl = is_altgr_fake_ctrl(data.vkCode, data.scanCode)
@@ -558,11 +575,11 @@ class WindowsBackend(BaseBackend):
             flags=f"0x{data.flags:02X}",
             injected=bool(injected),
             down=bool(down),
-            active_passthrough=sorted(self.active_passthrough_keys),
+            active_passthrough=sorted(self.active_passthrough_keys & KEYS),
             forwarded_mods=sorted(k for k in self.forwarded_keys if k in MODIFIERS),
             phys_mods=sorted(k for k in self.keys if k in MODIFIERS),
         )
-        if key in MODIFIERS or trigger or fake_ctrl or mask:
+        if (data.vkCode in WINDOWS_KEYS and key in KEYS and (key in MODIFIERS or trigger or fake_ctrl)) or mask:
             fields.update(vk=f"0x{data.vkCode:02X}", scan=f"0x{data.scanCode:X}", key=key)
         else:
             fields["kind"] = "other"  # Character, text (VK_PACKET) or unmapped key: no vk/scan.
@@ -662,9 +679,12 @@ class WindowsBackend(BaseBackend):
         if code >= 0:
             try:
                 data = C.cast(pointer, C.POINTER(KeyHook)).contents
+                down = msg in (0x0100, 0x0104)
+                if self.captured and data.dwExtraInfo == MARKER:
+                    diagnostics.hook("self_injected_ignored", data.vkCode, data.scanCode, data.flags, down,
+                                     decode_windows_key(data.vkCode, data.scanCode, data.flags))
                 if data.dwExtraInfo != MARKER:
                     injected = bool(data.flags & 0x12)
-                    down = msg in (0x0100, 0x0104)
                     # Windows marks AltGr's synthetic Ctrl with scan bit 0x200. Only
                     # forward the physical RAlt. A genuine Ctrl has its own HID state.
                     if is_altgr_fake_ctrl(data.vkCode, data.scanCode):
@@ -675,6 +695,7 @@ class WindowsBackend(BaseBackend):
                             local = True
                         self._altgr_ctrl_route = ("local" if local else "blocked") if down else None
                         if not local:
+                            self._log_key("altgr_fake_ctrl_filtered", msg, data, injected, down, 224)
                             return 1
                         self._log_key("altgr_fake_ctrl_passthrough", msg, data, injected, down, 224)
                         return U.CallNextHookEx(None, code, msg, pointer)
@@ -682,6 +703,14 @@ class WindowsBackend(BaseBackend):
                         return 1
                     if not injected:
                         self._ctrl_mask_window = False
+                    elif self.captured and not self.forward_injected:
+                        key = decode_windows_key(data.vkCode, data.scanCode, data.flags)
+                        if key in ALT:
+                            if down:
+                                self._ignored_macro_alt.add(key)
+                            else:
+                                self._ignored_macro_alt.discard(key)
+                        self._log_key("injected_ignored", msg, data, injected, down, key)
                     if not injected or (self.captured and self.forward_injected):
                         key = decode_windows_key(data.vkCode, data.scanCode, data.flags, U.MapVirtualKeyW)
                         event = {"type": "key", "key": key, "down": down} if key else None
@@ -731,6 +760,9 @@ class WindowsBackend(BaseBackend):
                                 return U.CallNextHookEx(None, code, msg, pointer)
                             if (self.captured and event and event["down"] and (data.flags & 0x20)
                                     and key not in ALT and not (self.keys & ALT)
+                                    # A forwarded or locally ignored macro Alt has its own release.
+                                    # Resync would invent a physical Alt with no matching release.
+                                    and not (self.forwarded_keys & ALT) and not self._ignored_macro_alt
                                     and not (self.active_passthrough_keys & ALT)):
                                 alt_key = self._resync_alt_key()
                                 if alt_key:
@@ -822,6 +854,7 @@ class WindowsBackend(BaseBackend):
             if U.GetAsyncKeyState(vk) & 0x8000:
                 if hid not in self.keys and (
                     (self.forward_injected and hid in self.passthrough_keys)
+                    or hid in self._ignored_macro_alt
                     or (hid == 224 and self._altgr_ctrl_route)
                 ):
                     continue

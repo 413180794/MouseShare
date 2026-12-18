@@ -12,6 +12,8 @@ import time
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.asymmetric import ec
 
+from . import __version__
+from .diagnostics import app_version
 from .pointer_trace import trace
 from .macro_engine import FEATURE as MACRO_FEATURE, valid_macro
 from .i18n import tr
@@ -143,6 +145,7 @@ class Session:
         self.lane, self.work = lane, work
         self.peer_features, self.peer_port = [], INPUT_PORT
         self.peer_os = ""
+        self.peer_version = None
         self.peer_screen, self.control_session = {}, None
         self.wake_read = self.wake_write = None
 
@@ -180,7 +183,7 @@ class Session:
         local = self.owner.identity.hello(self.owner.settings.get("name"))
         local.update(features=input_features(),
                      port=self.owner.port, screen=self.owner.screen_provider(),
-                     os=platform.system())
+                     os=platform.system(), app_version=__version__)
         # Commit before revealing either random nonce. This prevents a middleman
         # choosing its nonce after seeing the other side's SAS input.
         commitment = hashlib.sha256(frame(local)).hexdigest()
@@ -199,6 +202,7 @@ class Session:
             raise ProtocolError("Pairing commitment mismatch")
         remote_der, remote_cert, remote_nonce = check_hello(remote)
         self.peer_id, self.peer_name = remote["id"], remote["name"]
+        self.peer_version = app_version(remote.get("app_version"))
         self.peer_screen = remote.get("screen", {})
         from .displays import validate_screen
         self.peer_screen = validate_screen(self.peer_screen)

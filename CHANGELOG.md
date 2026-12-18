@@ -1,5 +1,13 @@
 # 更新日志
 
+## 0.7.16 (2026-12-17)
+
+- 在「共享设置」和「管理远程快捷动作」中新增「导出诊断日志」。报告包含设备、版本、控制状态、已保存的规则摘要和最近 400 条诊断记录。仅在本机选择保存位置后写入文件，保存后可打开所在文件夹。
+- 诊断记录区分宏转发关闭、本机放行、AltGr 过滤、来源或修饰键不符、冷却及启动失败。排除普通字符、宏文字、剪贴板和认证数据。网址去除用户信息、查询参数和片段，程序仅显示文件名。旧版对端未提供应用版本时显示为 `null`。
+- 修复 Windows 宏已按住 Alt 时，实体键可能引起额外的 Alt 按下、影响后续单键规则的问题。关闭宏转发时，本机模拟的 Alt 也不会再因后续实体键误发到对端。启用规则但总开关关闭时，两处设置界面都会提示。
+
+**English** — Export a local, redacted diagnostic report from Preferences or Manage Remote Actions. Both views warn when the master switch blocks enabled rules. On Windows, physical input during a macro-held Alt no longer creates an extra Alt press.
+
 ## 0.7.15 (2026-12-17)
 
 - 解除管理员模式下远程快捷动作的限制。控制需要管理员权限的游戏时，MouseShare 可以继续以管理员身份运行。Windows 优先通过桌面资源管理器以普通用户权限打开网址或启动程序，失败时自动直接启动，目标可能继承管理员权限。

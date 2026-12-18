@@ -1,8 +1,11 @@
 """UI reorganizations must preserve saved pairing and all sharing controls."""
+import json
 import ntpath
+import re
 import os
 import time
 from types import SimpleNamespace
+from pathlib import Path
 from unittest.mock import Mock
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
@@ -75,6 +78,10 @@ def test_remote_actions_preferences_and_editor(window, app, language):
 
     QTimer.singleShot(0, add)
     dialog.edit(new=True)
+    assert not dialog.warning.isHidden()
+    dialog.enabled.setChecked(True)
+    assert dialog.warning.isHidden()
+    dialog.enabled.setChecked(False)
     assert dialog.change.isEnabled()
     item = dialog.table.topLevelItem(0)
     assert item.text(1) == "example.org" and item.text(2) == "Ctrl + F9"
@@ -104,6 +111,59 @@ def test_remote_actions_preferences_and_editor(window, app, language):
     dialog.remove.click()
     dialog.accept()
     assert Settings(window.settings.directory).get("remote_actions") == []
+
+
+@pytest.mark.parametrize("language", ["zh_CN", "en"])
+def test_export_diagnostics_from_both_buttons(window, language, monkeypatch, tmp_path):
+    window.language_choice.setCurrentIndex(window.language_choice.findData(language))
+    dialog = ActionsDialog(window, window.engine)
+    expected = "导出诊断日志" if language == "zh_CN" else "Export Diagnostic Log"
+    destination = tmp_path / "诊断 report.txt"
+    save = Mock(return_value=(str(destination), ""))
+    reveal = Mock(return_value=True)
+    monkeypatch.setattr(remote_actions_ui.QFileDialog, "getSaveFileName", save)
+    monkeypatch.setattr(remote_actions_ui.QDesktopServices, "openUrl", reveal)
+
+    def result(box):
+        assert str(destination) in box.text()
+        label = "打开所在文件夹" if language == "zh_CN" else "Show in folder"
+        next(button for button in box.buttons() if button.text() == label).click()
+
+    monkeypatch.setattr(remote_actions_ui.QMessageBox, "exec", result)
+    for button in [window.remote_actions_panel.export, dialog.export]:
+        assert button.text() == expected
+        button.click()
+        assert re.fullmatch(r"MouseShare-diagnostic-\d{8}-\d{6}\.txt", Path(save.call_args.args[2]).name)
+        assert json.loads(destination.read_text(encoding="utf-8"))["snapshot"]["device_id"] == window.identity.id
+        if os.name == "posix":
+            assert destination.stat().st_mode & 0o777 == 0o600
+        assert Path(reveal.call_args.args[0].toLocalFile()) == tmp_path
+        destination.unlink()
+    assert reveal.call_count == save.call_count == 2
+    dialog.close()
+
+
+def test_export_cancellation_failure_and_ownership_change(window, monkeypatch, tmp_path):
+    panel, engine = window.remote_actions_panel, window.engine
+    save = Mock(return_value=("", ""))
+    warning = Mock()
+    monkeypatch.setattr(remote_actions_ui.QFileDialog, "getSaveFileName", save)
+    monkeypatch.setattr(remote_actions_ui.QMessageBox, "warning", warning)
+    panel.export.click()
+    warning.assert_not_called()
+    save.return_value = (str(tmp_path / "missing" / "report.txt"), "")
+    panel.export.click()
+    warning.assert_called_once()
+
+    def changed(*args):
+        engine.input_epoch += 1
+        return str(tmp_path / "report.txt"), ""
+
+    save.side_effect = changed
+    panel.export.click()
+    assert not (tmp_path / "report.txt").exists()
+    panel.update("receiving")
+    assert not panel.export.isEnabled()
 
 
 def test_remote_actions_lock_and_discard_stale_drafts(window, app):

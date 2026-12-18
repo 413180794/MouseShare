@@ -5,6 +5,7 @@ from unittest.mock import Mock
 
 import pytest
 
+from mouseshare import __version__
 from mouseshare.config import Settings
 from mouseshare.engine import Engine
 from mouseshare.input.base import NullBackend
@@ -48,6 +49,7 @@ def test_tls_remote_actions_only_use_receiver_bindings(tmp_path, monkeypatch):
     try:
         a.connect("127.0.0.1", b.port, b.identity.id)
         wait_for(lambda: source.peer_available and target.peer_available)
+        assert source.session.peer_version == target.session.peer_version == __version__
         target.settings.set(remote_actions_enabled=True, remote_actions=[
             dict(id="receiver", enabled=True, peer_id=a.identity.id, trigger=dict(kind="key", hid=66),
                  action_type="open_url", target="https://example.org")])
@@ -71,6 +73,7 @@ def test_tls_remote_actions_only_use_receiver_bindings(tmp_path, monkeypatch):
 
 @pytest.mark.parametrize("vk,scan,flags,prefix", [
     (0xA5, 0x38, 0x21, None),  # VK_RMENU, LLKHF_EXTENDED
+    (0xA5, 0, 0x10, None),  # Software macro without a scan code or extended flag
     (0x12, 0xE038, 0, None),  # VK_MENU with extended scan
     (0xA5, 0x38, 0, (0xA2, 0x21D, 0)),  # AltGr, missing extended flag
     (0xA5, 0xE038, 1, (0x11, 0xE21D, 0x10)),
@@ -86,7 +89,7 @@ def test_windows_ralt_hook_to_elevated_receiver_tls(tmp_path, monkeypatch, windo
     # Feed real low-level hook callbacks into the TLS engine, with no OS hooks installed.
     hooks = windows_hooks.WindowsBackend(source.enqueue)
     hooks.captured = True
-    hooks.configure(forward_injected=bool(prefix and prefix[2]), passthrough_triggers=["LWin"])
+    hooks.configure(forward_injected=bool(flags & 0x10 or prefix and prefix[2]), passthrough_triggers=["LWin"])
 
     def key(vk, scan, flags, down):
         data = windows_hooks.KeyHook(vkCode=vk, scanCode=scan, flags=flags | (0 if down else 0x80))
@@ -145,6 +148,38 @@ def test_altgr_prefix_stays_local_across_capture_or_macro_passthrough(windows_ho
     assert hooks.key_proc(0, 0x0101, ctypes.addressof(data)) == 0
     assert not hooks._altgr_passthrough_ctrl and not hooks.keys
     emit.assert_not_called()
+
+
+def test_injected_right_alt_with_physical_payload_does_not_leave_phantom_alt(windows_hooks):
+    events = []
+    hooks = windows_hooks.WindowsBackend(events.append)
+    hooks.configure(forward_injected=True)
+    hooks.captured = True
+    windows_hooks.U.GetAsyncKeyState.return_value = 0  # Suppressed key never reached the OS.
+    for vk, scan, flags in [(0xA5, 0, 0x10), (0x78, 0x43, 0x20), (0x78, 0x43, 0xA0),
+                            (0xA5, 0, 0x90), (0xA5, 0, 0x10), (0xA5, 0, 0x90)]:
+        data = windows_hooks.KeyHook(vkCode=vk, scanCode=scan, flags=flags)
+        assert hooks.key_proc(0, 0x0105 if flags & 0x80 else 0x0104, ctypes.addressof(data)) == 1
+    assert [e["key"] for e in events] == [230, 66, 66, 230, 230, 230]
+    assert not hooks.keys and not hooks.forwarded_keys and not hooks.alt_resyncs
+
+
+def test_ignored_macro_alt_does_not_resync_as_physical_alt(windows_hooks):
+    events = []
+    hooks = windows_hooks.WindowsBackend(events.append)
+    hooks.captured = True
+    windows_hooks.U.GetAsyncKeyState.side_effect = lambda vk: 0x8000 if vk == 0xA5 else 0
+    for vk, scan, flags in [(0xA5, 0, 0x10), (0x78, 0x43, 0x20), (0x78, 0x43, 0xA0), (0xA5, 0, 0x90)]:
+        data = windows_hooks.KeyHook(vkCode=vk, scanCode=scan, flags=flags)
+        assert hooks.key_proc(0, 0x0105 if flags & 0x80 else 0x0104, ctypes.addressof(data)) == int(vk == 0x78)
+        if flags == 0x10:
+            assert not hooks.active_modifiers()
+    assert [e["key"] for e in events] == [66, 66]
+    assert not hooks.keys and not hooks.alt_resyncs
+    # Missing physical Alt presses are still repaired after the ignored pair.
+    data = windows_hooks.KeyHook(vkCode=0x78, scanCode=0x43, flags=0x20)
+    hooks.key_proc(0, 0x0104, ctypes.addressof(data))
+    assert [e["key"] for e in events[-2:]] == [230, 66]
 
 
 def test_two_engines_route_input_and_revoke_on_game_mode(tmp_path):

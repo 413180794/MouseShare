@@ -6,7 +6,11 @@ Windows / macOS / Linux（X11）局域网鼠标键盘、剪贴板和文件共享
 
 [下载安装包](https://github.com/413180794/MouseShare/releases) · [构建记录](https://github.com/413180794/MouseShare/actions) · [双机验收清单](docs/ACCEPTANCE.md)
 
-**MouseShare 0.7.15** · [更新说明与 Windows 升级指南](docs/RELEASE.md)
+**MouseShare 0.7.16** · [更新说明与 Windows 升级指南](docs/RELEASE.md)
+
+**快捷动作没有响应时**，先在被控端勾选总开关和「启用此规则」，点击「保存并应用」。用实体右 Alt 测试时，控制端不要把右 Alt 留给本机宏。若用软件将鼠标侧键映射为右 Alt，请在 Windows 控制端开启「转发本机宏软件模拟输入」并保存。
+
+两端都升级后复现一次，回到各自本机，在 **共享设置 → 导出诊断日志** 或 **管理远程快捷动作 → 导出诊断日志** 中保存，再点「打开所在文件夹」。无需开启单独的宏日志。报告含设备名称、ID、网址主机和路径、程序文件名及最近 400 条诊断记录。不会自动上传，请先检查再私下分享。[详细说明](docs/安装与使用指南.md)
 
 「远程快捷动作」默认关闭，管理员模式也可使用。在被控电脑上用本机键鼠打开 **共享设置 → 管理远程快捷动作**，为已配对的控制端绑定单键、组合键、鼠标中键或侧键。远程控制时，按下触发键即可在被控电脑上打开指定网址或启动本机程序，前台窗口不会收到该键。Windows 管理员模式下优先通过桌面资源管理器以普通用户权限启动目标，失败后直接启动，目标可能继承管理员权限。
 
@@ -26,12 +30,12 @@ Windows、macOS 和 Linux 均支持简体中文与英文。首次启动跟随系
 
 | 电脑 | 下载文件 | 安装方式 |
 | --- | --- | --- |
-| Windows 10/11 x64 | `MouseShare-0.7.15-Windows-x64-Setup.exe` | 运行安装程序，保留专用网络防火墙规则 |
-| Apple Silicon Mac，macOS 13+ | `MouseShare-0.7.15-macOS-arm64.dmg` | 打开 DMG，拖入「应用程序」 |
-| Intel Mac，macOS 13+ | `MouseShare-0.7.15-macOS-x86_64.dmg` | 打开 DMG，拖入「应用程序」 |
-| Linux x64，Ubuntu 22.04+ / Debian 12+ | `MouseShare-0.7.15-Linux-x64.deb` 或 `.tar.gz` | `sudo apt install ./文件名.deb`；便携包解压运行 |
-| Linux ARM64，Ubuntu 24.04+ / Debian 13+ | `MouseShare-0.7.15-Linux-arm64.deb` 或 `.tar.gz` | 同上 |
-| Windows 便携版 | `MouseShare-0.7.15-Windows-x64-portable.zip` | 完整解压后运行 `MouseShare.exe` |
+| Windows 10/11 x64 | `MouseShare-0.7.16-Windows-x64-Setup.exe` | 运行安装程序，保留专用网络防火墙规则 |
+| Apple Silicon Mac，macOS 13+ | `MouseShare-0.7.16-macOS-arm64.dmg` | 打开 DMG，拖入「应用程序」 |
+| Intel Mac，macOS 13+ | `MouseShare-0.7.16-macOS-x86_64.dmg` | 打开 DMG，拖入「应用程序」 |
+| Linux x64，Ubuntu 22.04+ / Debian 12+ | `MouseShare-0.7.16-Linux-x64.deb` 或 `.tar.gz` | `sudo apt install ./文件名.deb`；便携包解压运行 |
+| Linux ARM64，Ubuntu 24.04+ / Debian 13+ | `MouseShare-0.7.16-Linux-arm64.deb` 或 `.tar.gz` | 同上 |
+| Windows 便携版 | `MouseShare-0.7.16-Windows-x64-portable.zip` | 完整解压后运行 `MouseShare.exe` |
 
 所有包都包含运行依赖，使用者无需安装 Python。Windows 安装程序仅在安装及添加防火墙规则时请求管理员权限，应用默认以普通用户身份运行。
 

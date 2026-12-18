@@ -11,6 +11,13 @@ _P = C.c_void_p
 _I = C.c_int32
 
 
+class ShellError(OSError):
+    def __init__(self, stage, hr):
+        super().__init__(stage)
+        self.stage = stage
+        self.hresult = hr
+
+
 class _Variant(C.Structure):
     # Only VT_EMPTY and VT_I4 are needed. Keep the native VARIANT alignment
     # and space for the two-pointer BRECORD even when passing an empty value.
@@ -35,7 +42,7 @@ def _desktop_dispatch(ole, stack):
         if result:
             stack.callback(_method(result, 2), result)  # IUnknown::Release
         if hr != 0 or not result:  # FindWindowSW can return S_FALSE.
-            raise OSError("Desktop shell unavailable")
+            raise ShellError("desktop_dispatch", hr)
         return result
 
     def query(obj, iid):
@@ -69,8 +76,9 @@ def initialize_com(stack):
     ole.CoUninitialize.argtypes = []
     ole.CoUninitialize.restype = None
     # COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE. Balance S_FALSE too.
-    if ole.CoInitializeEx(None, 0x2 | 0x4) not in (0, 1):
-        raise OSError("COM initialization failed")
+    hr = ole.CoInitializeEx(None, 0x2 | 0x4)
+    if hr not in (0, 1):
+        raise ShellError("CoInitializeEx", hr)
     stack.callback(ole.CoUninitialize)
     return ole
 
@@ -91,4 +99,7 @@ def open_on_desktop(target, current):
         execute = _method(shell, 31, _P, _Variant, _Variant, _Variant, _Variant)
         if not current():  # Desktop acquisition may have outlived the input session.
             return False
-        return execute(shell, filename, _Variant(), _Variant(), _Variant(), _Variant(vt=3, value=1)) == 0
+        hr = execute(shell, filename, _Variant(), _Variant(), _Variant(), _Variant(vt=3, value=1))
+        if hr != 0:
+            raise ShellError("ShellExecute", hr)
+        return True

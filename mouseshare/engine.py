@@ -4,6 +4,7 @@ import threading
 import time
 import uuid
 
+from .diagnostics import MODIFIER_IDS, app_version, candidate, diagnostics, trigger_fields
 from .pointer_trace import trace
 from .i18n import tr
 from .displays import crossing, native, normalized, project
@@ -77,6 +78,7 @@ class Engine:
         self.controller = False
         self.state = 'local'
         self.remote_actions = RemoteActions(clock)
+        self._sent_modifiers = set()
         self.settings.actions_editable = lambda: self.state == 'local'
         self.peer_available = self.paused = self.system_blocked = False
         self.manual_game = settings.get('game_mode')
@@ -214,7 +216,23 @@ class Engine:
             trace.record('send_move', dx=message['dx'], dy=message['dy'], state=self.state)
         if self.flow and message['type'] not in {'available', 'blocked'}:
             message = {**message, 'flow': self.flow}
-        if self.session and self.session.send(message):
+        queued = bool(self.session and self.session.send(message))
+        kind = message['type']
+        if kind == 'enter':
+            self._sent_modifiers = set(message.get('modifiers', ())) & MODIFIER_IDS
+            diagnostics.record('enter_sent', peer_id=peer_id(self.session), queued=queued,
+                               modifiers=sorted(self._sent_modifiers))
+        elif kind in ('key', 'button') and candidate(kind, message[kind]):
+            code = message[kind]
+            if queued and kind == 'key' and code in MODIFIER_IDS:
+                if message['down']:
+                    self._sent_modifiers.add(code)
+                else:
+                    self._sent_modifiers.discard(code)
+            diagnostics.record('send', peer_id=peer_id(self.session), queued=queued,
+                               down=message['down'], modifiers=sorted(self._sent_modifiers),
+                               **trigger_fields(kind, code))
+        if queued:
             return True
         if self.state != 'local':
             self.release(True, text_cancel='send' if self.state in {'sending', 'pending'} else None)
@@ -496,6 +514,9 @@ class Engine:
 
     def release(self, tell_peer=True, *, return_edge=None, return_ratio=None, return_point=None, text_cancel=None):
         prior, flow = self.state, self.flow
+        if prior != 'local':
+            diagnostics.record('release', peer_id=peer_id(self.session), prior=prior)
+        self._sent_modifiers.clear()
         self.remote_actions.reset()
         armed = 'skip'
         if text_cancel and prior in {'sending', 'pending'}:
@@ -563,6 +584,8 @@ class Engine:
             self.handle_command(event)
         elif kind == 'connected':
             session = event['session']
+            diagnostics.record('connected', peer_id=peer_id(session),
+                               version=app_version(getattr(session, 'peer_version', None)))
             self.sessions[peer_id(session)] = session
             self.availability[peer_id(session)] = False
             if self.session is None:
@@ -576,6 +599,7 @@ class Engine:
         elif kind == 'disconnected':
             session = event['session']
             key = peer_id(session)
+            diagnostics.record('disconnected', peer_id=key)
             if self.session is session or self.participants.get(key) is session:
                 self.release(True, text_cancel='disconnect' if self.state in {'sending', 'pending'} else None)
             if self.sessions.get(key) is session:
@@ -915,6 +939,7 @@ class Engine:
         kind, key = message['type'], peer_id(session)
         if kind in {'enter', 'entered', 'release', 'return', 'route', 'standby', 'blocked', 'available'}:
             trace.record('receive_control', kind=kind, state=self.state)
+            diagnostics.record('receive_control', kind=kind, state=self.state, peer_id=key)
         if kind == 'screen' and supports(session, 'monitors-v1'):
             from .displays import validate_screen
             screen = validate_screen(message.get('screen'))
@@ -964,8 +989,8 @@ class Engine:
             with self.settings.lock:
                 self.input_epoch += 1
                 self.state, self.route_edge = 'receiving', None
-                rules = (self.settings.get('remote_actions')
-                         if self.settings.get('remote_actions_enabled') else ())
+                master = self.settings.get('remote_actions_enabled')
+                rules = self.settings.get('remote_actions') if master else ()
             self._clear_incoming_text()
             self.peer_available = self.availability.get(key, False)
             self.controller = False
@@ -984,7 +1009,8 @@ class Engine:
             modifiers = message.get('modifiers') or []
             if modifiers and self.settings.get('swap_ctrl_meta', False):
                 modifiers = [{224: 227, 227: 224, 228: 231, 231: 228}.get(c, c) for c in modifiers]
-            self.remote_actions.reset(rules, modifiers)
+            self.remote_actions.reset(rules, modifiers, enabled=master)
+            diagnostics.record('receiving', peer_id=key, master_enabled=master, modifiers=sorted(modifiers))
             try:
                 self.backend.sync_modifiers(modifiers)
             except OSError:
@@ -992,7 +1018,14 @@ class Engine:
             self.send({'type': 'entered'})
             return
         active = session is self.session or self.controller and self.participants.get(key) is session
-        if not active or not self.flow_matches(message, session):
+        valid_flow = active and self.flow_matches(message, session)
+        if (kind in ('key', 'button') and candidate(kind, message[kind])
+                and (not valid_flow or self.state != 'receiving' or not self.available)):
+            diagnostics.record('receive_ignored', peer_id=key, state=self.state,
+                               reason='inactive_session' if not active else (
+                                   'flow_mismatch' if not valid_flow else 'not_receiving_or_blocked'),
+                               **trigger_fields(kind, message[kind]))
+        if not valid_flow:
             return
         # An edge reply can cross a later key press (or a complete double tap)
         # in flight. Only the controller can tell if the triggering move is current.
@@ -1024,6 +1057,7 @@ class Engine:
             if self.state == 'pending' and self.available:
                 self.handoff_durations.append(round(max(0, self.clock()-self.pending_since)*1000, 3))
                 self.state = 'sending'
+                diagnostics.record('sending', peer_id=key)
                 buffered, self.pending_events = self.pending_events, []
                 for event in buffered:
                     self.send(event)

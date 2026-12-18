@@ -1,4 +1,9 @@
 {
+  "导出诊断日志": "Export Diagnostic Log",
+  "文本文件 (*.txt)": "Text files (*.txt)",
+  "诊断日志已保存到\n{path}": "Diagnostic log saved to\n{path}",
+  "无法保存诊断日志，请选择其他位置重试。": "Could not save the diagnostic log. Try another location.",
+  "总开关已关闭，所有规则都不会执行。请勾选「启用本机远程快捷动作」并保存。": "All rules are inactive. Select “Enable Remote Actions on this computer” and save.",
   "远程快捷动作": "Remote Actions",
   "程序和快捷方式 (*.exe *.lnk)": "Apps and shortcuts (*.exe *.lnk)",
   "{state} · 已启用规则数 {count}": "{state} · Enabled rules {count}",

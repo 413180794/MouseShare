@@ -10,6 +10,12 @@ import threading
 import time
 from pathlib import Path
 
+from .diagnostics import BUTTONS, KEYS
+from .input.keymap import TRIGGER_BUTTONS, TRIGGER_KEYS
+
+_SAFE_LABELS = ({name for hid, name in TRIGGER_KEYS.values() if hid in KEYS}
+                | {name for button, name in TRIGGER_BUTTONS.values() if button in BUTTONS})
+
 
 class MacroDiagLog:
     def __init__(self, capacity=4096, file_limit=2 * 1024 * 1024):
@@ -41,7 +47,8 @@ class MacroDiagLog:
                 "diag_start",
                 pid=os.getpid(),
                 forward_injected=bool(forward_injected),
-                passthrough_triggers=list(passthrough_triggers or ()),
+                passthrough_triggers=[label for label in passthrough_triggers or ()
+                                      if isinstance(label, str) and label in _SAFE_LABELS],
             )
 
     def record(self, event: str, **fields):

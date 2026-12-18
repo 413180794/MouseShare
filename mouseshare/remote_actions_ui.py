@@ -1,21 +1,68 @@
 """Local-only editor for receiver bindings. Drafts expire at a change of ownership."""
 import os
 import sys
+from datetime import datetime
 from html import escape
 from pathlib import Path
 from urllib.parse import urlparse
 from uuid import uuid4
 
-from PySide6.QtWidgets import QFileDialog, QHeaderView, QHBoxLayout, QTreeWidget, QTreeWidgetItem, QVBoxLayout
+from PySide6.QtCore import QFileDevice, QIODevice, QSaveFile, QStandardPaths, Qt, QUrl
+from PySide6.QtGui import QDesktopServices
+from PySide6.QtWidgets import QFileDialog, QHeaderView, QHBoxLayout, QMessageBox, QTreeWidget, QTreeWidgetItem, QVBoxLayout
 
+from .diagnostics import diagnostics
 from .i18n import tr
 from .i18n_widgets import QCheckBox, QComboBox, QDialog, QFormLayout, QLineEdit, QPushButton
 from .input.keymap import TRIGGER_KEYS
 from .remote_actions import MODIFIER_HIDS, MODIFIERS, normalize_rule
 from .trigger_picker import format_trigger_label
-from .ui import ACCENT_INK, ACCENT_SOFT, BG, INK_2, LINE, card, text_label
+from .ui import ACCENT_INK, ACCENT_SOFT, BG, INK_2, LINE, WARN_INK, WARN_SOFT, card, text_label
 
 _KEYS = dict(TRIGGER_KEYS.values())
+
+
+def _export(parent, engine):
+    if engine.state != "local":
+        return
+    epoch = engine.input_epoch
+    desktop = QStandardPaths.writableLocation(QStandardPaths.StandardLocation.DesktopLocation)
+    directory = Path(desktop) if desktop and Path(desktop).is_dir() else Path.home()
+    default = directory / datetime.now().strftime("MouseShare-diagnostic-%Y%m%d-%H%M%S.txt")
+    title = tr("导出诊断日志")
+    path, _ = QFileDialog.getSaveFileName(parent, title, str(default), tr("文本文件 (*.txt)"))
+    if not path or engine.state != "local" or engine.input_epoch != epoch:
+        return
+    data = diagnostics.report(engine).encode("utf-8", errors="replace")
+    output = QSaveFile(path)
+    owner = QFileDevice.Permission.ReadOwner | QFileDevice.Permission.WriteOwner
+    if (not output.open(QIODevice.OpenModeFlag.WriteOnly)
+            or (os.name == "posix" and not output.setPermissions(owner))
+            or output.write(data) != len(data)
+            or not output.commit()):
+        QMessageBox.warning(parent, title, tr("无法保存诊断日志，请选择其他位置重试。"))
+        return
+    box = QMessageBox(parent)
+    box.setWindowTitle(title)
+    box.setTextFormat(Qt.TextFormat.PlainText)
+    box.setText(tr("诊断日志已保存到\n{path}", path=path))
+    folder = box.addButton(tr("打开所在文件夹"), QMessageBox.ButtonRole.ActionRole)
+    box.addButton(tr("关闭"), QMessageBox.ButtonRole.RejectRole)
+    box.exec()
+    if box.clickedButton() == folder and engine.state == "local" and engine.input_epoch == epoch:
+        QDesktopServices.openUrl(QUrl.fromLocalFile(str(Path(path).parent)))
+    box.deleteLater()
+
+
+def _export_button(parent, engine):
+    button = QPushButton(tr("导出诊断日志"))
+    button.setAutoDefault(False)
+    button.clicked.connect(lambda: _export(parent, engine))
+    return button
+
+
+def _master_warning():
+    return tr("总开关已关闭，所有规则都不会执行。请勾选「启用本机远程快捷动作」并保存。")
 
 
 def _buttons():
@@ -172,6 +219,10 @@ class ActionsDialog(QDialog):
         self.enabled = QCheckBox(tr("启用本机远程快捷动作（默认关闭）"))
         self.enabled.setChecked(engine.settings.get("remote_actions_enabled"))
         body.addWidget(self.enabled)
+        self.warning = text_label(_master_warning(), "hint", True)
+        self.warning.setStyleSheet(f"color: {WARN_INK}; background: {WARN_SOFT}; padding: 8px; font-weight: 600;")
+        body.addWidget(self.warning)
+        self.enabled.toggled.connect(self.refresh_warning)
         body.addWidget(text_label(tr("仅授权可信目标。指定设备的规则优先，同一来源下首条匹配的启用规则生效。"), "hint", True))
         self.table = QTreeWidget()
         self.table.setStyleSheet(f"""
@@ -197,15 +248,21 @@ class ActionsDialog(QDialog):
         for button in (add, self.change, self.remove):
             row.addWidget(button)
         row.addStretch()
+        self.export = _export_button(self, engine)
+        row.addWidget(self.export)
         body.addLayout(row)
         self.refresh()
         _footer(self, layout, tr("保存并应用"))
+
+    def refresh_warning(self):
+        self.warning.setVisible(not self.enabled.isChecked() and any(r["enabled"] for r in self.rules))
 
     def select(self):
         for button in (self.change, self.remove):
             button.setEnabled(bool(self.table.selectedItems()))
 
     def refresh(self):
+        self.refresh_warning()
         self.table.clear()
         peers = self.engine.settings.get("peers")
         for rule in self.rules:
@@ -273,6 +330,8 @@ class RemoteActionsPanel:
         row.addWidget(self.manage)
         self.summary = text_label("", "hint", True)
         row.addWidget(self.summary, 1)
+        self.export = _export_button(window, window.engine)
+        row.addWidget(self.export)
         body.addLayout(row)
         self.refresh_summary()
         self.notice = text_label(tr("请在本地操作本电脑时修改远程快捷动作"), "hint", True)
@@ -283,11 +342,14 @@ class RemoteActionsPanel:
         settings = self.window.settings
         state = tr("已启用") if settings.get("remote_actions_enabled") else tr("已停用")
         count = sum(rule["enabled"] for rule in settings.get("remote_actions"))
-        self.summary.setText(tr("{state} · 已启用规则数 {count}", state=state, count=count))
+        off = count and not settings.get("remote_actions_enabled")
+        self.summary.setStyleSheet(f"color: {WARN_INK}; font-weight: 600;" if off else "")
+        self.summary.setText(_master_warning() if off else tr("{state} · 已启用规则数 {count}", state=state, count=count))
 
     def update(self, state):
         local = state == "local"
         self.manage.setEnabled(local)
+        self.export.setEnabled(local)
         self.notice.setVisible(not local)
         if not local and self.dialog:
             self.dialog.lock()

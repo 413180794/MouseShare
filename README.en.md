@@ -6,7 +6,11 @@ Share a keyboard, mouse, clipboard and files between **Windows, macOS and Linux 
 
 [Download](https://github.com/413180794/MouseShare/releases) · [Builds](https://github.com/413180794/MouseShare/actions) · [Acceptance checklist](docs/ACCEPTANCE.md)
 
-**MouseShare 0.7.15** · [Release notes and Windows upgrade instructions](docs/RELEASE.md)
+**MouseShare 0.7.16** · [Release notes and Windows upgrade instructions](docs/RELEASE.md)
+
+**If a Remote Action fails**, enable both the master switch and the rule on the receiver, then select **Save and apply**. For a physical Right Alt test, remove RAlt from the controller’s local macro triggers. If software maps a mouse button to Right Alt, select **Forward local software-injected macro input** on the Windows controller and save.
+
+Update both devices, reproduce once and return to local control. On each computer, choose **Export Diagnostic Log** in **Preferences** or **Manage Remote Actions**, save the file and select **Show in folder**. No separate macro logging is needed. The report includes device names and IDs, saved rules and up to 400 recent events. It omits typed characters, clipboard content, pairing secrets, URL credentials, queries, fragments and program directories. Review hosts, URL paths and app filenames before sharing privately. Nothing uploads automatically.
 
 **Remote Actions** are off by default. On the receiving computer, open **Preferences → Manage Remote Actions** using its local keyboard and mouse. Choose a paired computer and assign a key, a key combination, or a mouse button (middle or side) to open a website or launch an app. When that computer takes control, the receiver intercepts the trigger before it reaches the foreground window. When MouseShare runs as administrator on Windows, it first asks the desktop Explorer process to open the target as a standard user. If that fails, MouseShare opens the target directly and it may inherit administrator privileges.
 
@@ -26,12 +30,12 @@ The app supports **English and Simplified Chinese** on Windows, macOS and Linux.
 
 | Platform | Package | Installation |
 | --- | --- | --- |
-| Windows 10/11 x64 | `MouseShare-0.7.15-Windows-x64-Setup.exe` | Run Setup; retain private-LAN firewall rules |
-| Windows portable | `MouseShare-0.7.15-Windows-x64-portable.zip` | Extract everything and run `MouseShare.exe` |
-| Apple Silicon, macOS 13+ | `MouseShare-0.7.15-macOS-arm64.dmg` | Drag the app into Applications |
-| Intel, macOS 13+ | `MouseShare-0.7.15-macOS-x86_64.dmg` | Drag the app into Applications |
-| Linux x64, Ubuntu 22.04+ / Debian 12+ | `MouseShare-0.7.15-Linux-x64.deb` or `.tar.gz` | `sudo apt install ./package.deb`; or extract the portable archive |
-| Linux ARM64, Ubuntu 24.04+ / Debian 13+ | `MouseShare-0.7.15-Linux-arm64.deb` or `.tar.gz` | Same as above |
+| Windows 10/11 x64 | `MouseShare-0.7.16-Windows-x64-Setup.exe` | Run Setup; retain private-LAN firewall rules |
+| Windows portable | `MouseShare-0.7.16-Windows-x64-portable.zip` | Extract everything and run `MouseShare.exe` |
+| Apple Silicon, macOS 13+ | `MouseShare-0.7.16-macOS-arm64.dmg` | Drag the app into Applications |
+| Intel, macOS 13+ | `MouseShare-0.7.16-macOS-x86_64.dmg` | Drag the app into Applications |
+| Linux x64, Ubuntu 22.04+ / Debian 12+ | `MouseShare-0.7.16-Linux-x64.deb` or `.tar.gz` | `sudo apt install ./package.deb`; or extract the portable archive |
+| Linux ARM64, Ubuntu 24.04+ / Debian 13+ | `MouseShare-0.7.16-Linux-arm64.deb` or `.tar.gz` | Same as above |
 
 Packages include Python and Qt. Linux still requires X11/Qt system libraries; the DEB declares these dependencies. The portable archive includes a user-level `install.sh` that adds a menu entry and preserves older version directories. See [Linux instructions](docs/INSTALL-Linux.txt).
 
